@@ -57,8 +57,11 @@ from qvla.core.quantize import (
     FP4_E2M1_MAX,
     _fp4_e2m1_dequantize,
     _fp4_e2m1_quantize,
+    mxfp4_dequantize,
+    mxfp4_quantize_activation,
     nvfp4_dequantize,
     nvfp4_quantize_activation,
+    nvfp4_quantize_activation_static,
 )
 from qvla.core.pipeline import apply_input_pipeline
 
@@ -104,21 +107,22 @@ class QuantLinear(nn.Module):
         self.weight_format = getattr(pack, "weight_format", "int")
         self.act_bits = pack.act_bits
         self.act_format = getattr(pack, "act_format", "int")
-        if self.weight_format not in ("int", "fp", "nvfp"):
+        if self.weight_format not in ("int", "fp", "nvfp", "mxfp"):
             raise ValueError(
                 f"QuantLinear({pack.name!r}): weight_format must be "
-                f"'int', 'fp', or 'nvfp', got {self.weight_format!r}."
+                f"'int', 'fp', 'nvfp', or 'mxfp', got {self.weight_format!r}."
             )
-        if self.act_format not in ("int", "fp", "nvfp"):
+        if self.act_format not in ("int", "fp", "nvfp", "mxfp"):
             raise ValueError(
                 f"QuantLinear({pack.name!r}): act_format must be "
-                f"'int', 'fp', or 'nvfp', got {self.act_format!r}."
+                f"'int', 'fp', 'nvfp', or 'mxfp', got {self.act_format!r}."
             )
         self._weight_no_quant = is_no_quant(self.weight_bits)
         self._act_no_quant = is_no_quant(self.act_bits)
         self._act_qmin, self._act_qmax = symmetric_quant_range(self.act_bits)
         self._act_is_fp = self.act_format == "fp"
         self._act_is_nvfp = self.act_format == "nvfp"
+        self._act_is_mxfp = self.act_format == "mxfp"
         self.group_size = pack.group_size
         self.scope = pack.scope
         self.act_scale_mode = pack.act_scale_mode
@@ -129,20 +133,57 @@ class QuantLinear(nn.Module):
                 f"QuantLinear({pack.name!r}): NVFP4 weight requires group_size=16, "
                 f"got {self.group_size}."
             )
-        if self.act_format == "nvfp" and (
-            self.act_scale_mode != "dynamic"
-            or self.act_scale_granularity != "per_block"
-        ):
+        if self.weight_format == "mxfp" and self.group_size != 32:
             raise ValueError(
-                f"QuantLinear({pack.name!r}): NVFP4 activation requires "
-                "act_scale_mode='dynamic' and "
-                "act_scale_granularity='per_block'."
+                f"QuantLinear({pack.name!r}): MXFP4 weight requires group_size=32, "
+                f"got {self.group_size}."
             )
-        if self.act_scale_granularity == "per_block":
+        if self.act_format == "nvfp":
+            if self.act_scale_mode not in ("dynamic", "static", "per_step"):
+                raise ValueError(
+                    f"QuantLinear({pack.name!r}): NVFP4 activation requires "
+                    "act_scale_mode='dynamic', 'static', or 'per_step', "
+                    f"got {self.act_scale_mode!r}."
+                )
+            if self.act_scale_granularity != "per_block":
+                raise ValueError(
+                    f"QuantLinear({pack.name!r}): NVFP4 activation requires "
+                    "act_scale_granularity='per_block', "
+                    f"got {self.act_scale_granularity!r}."
+                )
+            if self.group_size != 16:
+                raise ValueError(
+                    f"QuantLinear({pack.name!r}): NVFP4 activation requires "
+                    f"group_size=16, got {self.group_size}."
+                )
+        if self.act_format == "mxfp":
             if self.act_scale_mode != "dynamic":
                 raise ValueError(
+                    f"QuantLinear({pack.name!r}): MXFP4 activation requires "
+                    f"act_scale_mode='dynamic', got {self.act_scale_mode!r}."
+                )
+            if self.act_scale_granularity != "per_block":
+                raise ValueError(
+                    f"QuantLinear({pack.name!r}): MXFP4 activation requires "
+                    "act_scale_granularity='per_block', "
+                    f"got {self.act_scale_granularity!r}."
+                )
+            if self.group_size != 32:
+                raise ValueError(
+                    f"QuantLinear({pack.name!r}): MXFP4 activation requires "
+                    f"group_size=32, got {self.group_size}."
+                )
+        if self.act_scale_granularity == "per_block":
+            if self.act_scale_mode == "dynamic":
+                pass
+            elif not (
+                self.act_format == "nvfp"
+                and self.act_scale_mode in ("static", "per_step")
+            ):
+                raise ValueError(
                     f"QuantLinear({pack.name!r}): per_block activation scaling "
-                    f"requires dynamic mode, got {self.act_scale_mode!r}."
+                    "requires dynamic mode, or NVFP4 static/per_step; "
+                    f"got mode={self.act_scale_mode!r}, format={self.act_format!r}."
                 )
             if self.group_size <= 0 or self.in_features % self.group_size != 0:
                 raise ValueError(
@@ -150,18 +191,13 @@ class QuantLinear(nn.Module):
                     f"must be divisible by positive group_size={self.group_size} "
                     "for per_block activation scaling."
                 )
-        if self.act_format == "nvfp" and self.group_size != 16:
-            raise ValueError(
-                f"QuantLinear({pack.name!r}): NVFP4 activation requires "
-                f"group_size=16, got {self.group_size}."
-            )
-        if self._act_is_nvfp and (
+        if self._act_is_nvfp and self.act_scale_mode == "dynamic" and (
             nvfp_activation_num_samples is None
             or nvfp_activation_num_samples <= 0
         ):
             raise ValueError(
-                f"QuantLinear({pack.name!r}): NVFP4 activation requires an "
-                "explicit positive nvfp_activation_num_samples."
+                f"QuantLinear({pack.name!r}): NVFP4 dynamic activation requires "
+                "an explicit positive nvfp_activation_num_samples."
             )
         self._flags = _RuntimeFlags(
             return_tuple=return_tuple,
@@ -325,6 +361,31 @@ class QuantLinear(nn.Module):
                 f"QuantLinear({self.name!r}): act_scale_mode="
                 f"{self.act_scale_mode!r} requires act_scale_table."
             )
+        if (
+            self._act_is_nvfp
+            and self.act_scale_mode in ("static", "per_step")
+            and self._has_scale_table
+        ):
+            expect = self.in_features // self.group_size
+            if self.act_scale_mode == "static":
+                if (
+                    self.act_scale_table.ndim != 1
+                    or int(self.act_scale_table.numel()) != expect
+                ):
+                    raise ValueError(
+                        f"QuantLinear({self.name!r}): NVFP4 static "
+                        f"act_scale_table must have shape ({expect},), got "
+                        f"{tuple(self.act_scale_table.shape)}."
+                    )
+            elif (
+                self.act_scale_table.ndim != 2
+                or int(self.act_scale_table.shape[1]) != expect
+            ):
+                raise ValueError(
+                    f"QuantLinear({self.name!r}): NVFP4 per_step "
+                    f"act_scale_table must have shape (num_steps, {expect}), "
+                    f"got {tuple(self.act_scale_table.shape)}."
+                )
 
         # Python int counter — see step_context.py for the rationale on why
         # this is safe even under CUDA graph capture.
@@ -463,12 +524,36 @@ class QuantLinear(nn.Module):
             return x_rot, torch.ones(1, 1, device=x_rot.device, dtype=torch.float32)
 
         if self._act_is_nvfp:
-            num_samples = self._flags.nvfp_activation_num_samples
-            assert num_samples is not None
-            x_dequant = nvfp4_quantize_activation(
-                x_rot,
-                group_size=self.group_size,
-                num_samples=num_samples,
+            if self.act_scale_mode == "dynamic":
+                num_samples = self._flags.nvfp_activation_num_samples
+                assert num_samples is not None
+                x_dequant = nvfp4_quantize_activation(
+                    x_rot,
+                    group_size=self.group_size,
+                    num_samples=num_samples,
+                ).to(self._flags.output_dtype)
+            else:
+                if self.act_scale_table is None:
+                    raise RuntimeError(
+                        f"QuantLinear({self.name}): NVFP4 "
+                        f"{self.act_scale_mode} activation requires "
+                        "act_scale_table."
+                    )
+                if self.act_scale_mode == "static":
+                    scale = self.act_scale_table
+                else:
+                    step = self._step_counter % self._num_steps
+                    scale = self.act_scale_table[step]
+                x_dequant = nvfp4_quantize_activation_static(
+                    x_rot,
+                    scale,
+                    group_size=self.group_size,
+                ).to(self._flags.output_dtype)
+            return x_dequant, torch.ones(1, 1, device=x_rot.device, dtype=torch.float32)
+
+        if self._act_is_mxfp:
+            x_dequant = mxfp4_quantize_activation(
+                x_rot, group_size=self.group_size
             ).to(self._flags.output_dtype)
             return x_dequant, torch.ones(1, 1, device=x_rot.device, dtype=torch.float32)
 
@@ -513,6 +598,8 @@ class QuantLinear(nn.Module):
             W_fp = nvfp4_dequantize(
                 q, scale, self.weight_scale_2, group_size=self.group_size
             )
+        elif self.weight_format == "mxfp":
+            W_fp = mxfp4_dequantize(q, scale, group_size=self.group_size)
         elif self.weight_format == "fp":
             vals = _fp4_e2m1_dequantize(q, device=q.device)
             if scale.ndim == 1:

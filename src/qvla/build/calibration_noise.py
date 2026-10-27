@@ -9,6 +9,9 @@ samples share one float32 noise drawn by a freshly seeded CPU generator.  It
 therefore exactly matches ``inference_seed=build_seed`` and is unaffected by
 global RNG consumption.
 
+``reproducible`` uses the same per-sample draws as ``per_sample``, but the run
+id is ``build_seed``. Rebuilding with the same seed repeats the noise.
+
 The noise shape/placement is model-specific and comes from
 :meth:`ModelAdapter.calibration_noise_spec`.
 """
@@ -27,7 +30,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-CalibrationNoiseMode = Literal["per_sample", "global"]
+CalibrationNoiseMode = Literal["per_sample", "global", "reproducible"]
 # Temporary cross-process validation artifacts for pi05-phyai.py.
 # Resolved relative to this file: ../../../.. / calibration_data / noise
 GLOBAL_NOISE_DUMP_DIR = (
@@ -173,7 +176,7 @@ def install_per_sample_calibration_noise(
     """Enable the selected fixed calibration-noise policy for any adapter."""
     if noise_ensemble_k < 1:
         raise ValueError(f"noise_ensemble_k must be >= 1, got {noise_ensemble_k}.")
-    if mode not in ("per_sample", "global"):
+    if mode not in ("per_sample", "global", "reproducible"):
         raise ValueError(f"Unknown calibration noise mode: {mode!r}.")
     if mode == "global" and noise_ensemble_k != 1:
         raise ValueError(
@@ -182,9 +185,13 @@ def install_per_sample_calibration_noise(
         )
     # Resolve shape eagerly so unsupported adapters fail at install time.
     _noise_spec(adapter)
+    if mode == "reproducible":
+        run_id = int(build_seed)
+    else:
+        run_id = new_calibration_noise_run_id(build_seed=build_seed)
     _STATE[id(adapter)] = _CalibrationNoiseState(
         mode=mode,
-        run_id=new_calibration_noise_run_id(build_seed=build_seed),
+        run_id=run_id,
         base_seed=build_seed,
         noise_ensemble_k=noise_ensemble_k,
     )
@@ -237,7 +244,7 @@ def calibration_noise_for_sample_if_enabled(
         )
         state.global_noise = noise
         return noise
-    elif state.mode == "per_sample":
+    elif state.mode == "per_sample" or state.mode == "reproducible":
         key = (sample_index, noise_index)
         cached = state.cache.get(key)
         if cached is not None:

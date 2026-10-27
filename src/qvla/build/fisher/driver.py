@@ -72,6 +72,8 @@ def compute_fisher_sensitivity(
     hutchinson_probes: int = 8,
     rotations: dict[str, "Transform"] | None = None,
     progress: Any | None = None,
+    per_step: bool = False,
+    hutchinson_seed: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """End-to-end Fisher sensitivity on the FP model.
 
@@ -104,6 +106,8 @@ def compute_fisher_sensitivity(
     collector_cls = _resolve_collector_class(fisher_type)
 
     if not target_modules:
+        if per_step:
+            raise RuntimeError("action sensitivity has no target layers.")
         logger.info("Fisher: no target modules; skipping.")
         return {}
 
@@ -182,6 +186,9 @@ def compute_fisher_sensitivity(
                     action_timestep=action_timestep,
                     method=method,
                     hutchinson_probes=hutchinson_probes,
+                    sample_indices=indices,
+                    noise_index=noise_index,
+                    hutchinson_seed=hutchinson_seed,
                 )
                 done += 1
                 if progress is not None:
@@ -200,12 +207,67 @@ def compute_fisher_sensitivity(
             _run_fisher_loop(fc)
         results = fc.get_results()
 
+    if per_step:
+        if fisher_type != "input_grad":
+            raise RuntimeError(
+                "per-step action sensitivity requires fisher_type='input_grad', "
+                f"got {fisher_type!r}."
+            )
+        return _input_grad_per_step(results, num_steps=num_dit_steps)
+
     aggregated: dict[str, torch.Tensor] = {}
     for name, result in results.items():
         aggregated[name] = result.aggregate(step_aggregation)
 
     _log_summary(target_modules, aggregated)
     return aggregated
+
+
+def _input_grad_per_step(
+    results: dict[str, Any],
+    *,
+    num_steps: int,
+) -> dict[str, torch.Tensor]:
+    """Stack per-denoise-step input-grad sensitivity. Missing steps raise."""
+    if num_steps < 1:
+        raise RuntimeError(f"num_steps must be >= 1, got {num_steps}.")
+    tables: dict[str, torch.Tensor] = {}
+    expected = set(range(num_steps))
+    for name, result in results.items():
+        if result.scope != "dit":
+            raise RuntimeError(
+                f"{name}: action sensitivity is DiT-only, got scope={result.scope!r}."
+            )
+        per_step = result.sensitivity_per_step()
+        keys = set(per_step)
+        if keys != expected:
+            raise RuntimeError(
+                f"{name}: action sensitivity steps {sorted(keys)} "
+                f"!= {list(range(num_steps))}."
+            )
+        rows = [
+            per_step[step].detach().to(dtype=torch.float32, device="cpu")
+            for step in range(num_steps)
+        ]
+        table = torch.stack(rows, dim=0)
+        if tuple(table.shape) != (num_steps, result.in_features):
+            raise RuntimeError(
+                f"{name}: action sensitivity shape {tuple(table.shape)} "
+                f"!= ({num_steps}, {result.in_features})."
+            )
+        if not bool(torch.isfinite(table).all().item()) or bool((table < 0).any().item()):
+            raise RuntimeError(
+                f"{name}: action sensitivity must be finite and non-negative."
+            )
+        for step in range(num_steps):
+            if float(table[step].sum().item()) <= 0.0:
+                raise RuntimeError(
+                    f"{name}: action sensitivity at denoise step {step} is all zero."
+                )
+        tables[name] = table
+    if not tables:
+        raise RuntimeError("action sensitivity produced no DiT layers.")
+    return tables
 
 
 def _validate_driver_inputs(

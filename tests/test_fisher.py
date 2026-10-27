@@ -140,6 +140,58 @@ def test_fisher_collector_batch_matches_per_sample_mean():
         assert torch.allclose(batched[name], per_sample[name], rtol=1e-4, atol=1e-5), name
 
 
+def test_seeded_hutchinson_batch_matches_per_sample():
+    """bs>1 with per-sample probes matches running each sample at bs=1."""
+    torch.manual_seed(0)
+    model = _ToyModel(d_in=8, d_hidden=4, d_out=3)
+    targets = _make_targets(model, scope="llm")
+    x = torch.randn(2, 8)
+    seed = 11
+    indices = [4, 9]
+
+    def _run(rows: torch.Tensor, sample_indices: list[int]) -> dict[str, torch.Tensor]:
+        with InputGradFisherCollector(targets, action_dim=3) as fc:
+            fc.begin_sample()
+            actions = model(rows.detach().requires_grad_(True))
+            fc.compute_jacobian_sensitivity(
+                actions,
+                model=model,
+                action_timestep="0",
+                method="hutchinson",
+                hutchinson_probes=4,
+                sample_indices=sample_indices,
+                noise_index=2,
+                hutchinson_seed=seed,
+            )
+            return {
+                name: result.aggregate("uniform").clone()
+                for name, result in fc.get_results().items()
+            }
+
+    batched = _run(x, indices)
+    with InputGradFisherCollector(targets, action_dim=3) as fc:
+        for row, sample_index in zip(x, indices):
+            fc.begin_sample()
+            actions = model(row.detach().reshape(1, -1).requires_grad_(True))
+            fc.compute_jacobian_sensitivity(
+                actions,
+                model=model,
+                action_timestep="0",
+                method="hutchinson",
+                hutchinson_probes=4,
+                sample_indices=[sample_index],
+                noise_index=2,
+                hutchinson_seed=seed,
+            )
+        per_sample = {
+            name: result.aggregate("uniform").clone()
+            for name, result in fc.get_results().items()
+        }
+
+    for name in batched:
+        assert torch.allclose(batched[name], per_sample[name], rtol=1e-5, atol=1e-6), name
+
+
 def test_fisher_collector_dit_per_step():
     """DiT layers called multiple times should get per-step sensitivity."""
     model = _ToyDiTModel(d=16, d_out=7, num_steps=3)
@@ -720,6 +772,36 @@ def test_config_needs_fisher():
         )
     )
     assert cfg_policy.needs_fisher
+
+
+def test_action_sensitivity_does_not_resize_engine_before_build():
+    from dataclasses import replace
+
+    from qvla.build.builder import _configure_adapter_for_fisher
+    from qvla.config import QVLAConfig
+
+    cfg = QVLAConfig.pi05_default()
+    dit = replace(
+        cfg.dit,
+        pipeline=("clip",),
+        num_steps=10,
+        act_outlier_std_k=3.0,
+        act_outlier_std_k_down=0.0,
+        act_outlier_std_k_up=0.0,
+        act_outlier_kappa=0.0,
+        act_outlier_selective_channels=False,
+        act_outlier_global=False,
+        act_outlier_per_sample_max=False,
+        act_outlier_fit_tokens="all",
+        act_outlier_output_budget=0.001,
+        act_outlier_action_sensitivity=True,
+    )
+    cfg = cfg.with_overrides(dit=dit)
+    adapter = type("Adapter", (), {})()
+    adapter.cfg = type("Cfg", (), {"max_batch_size": 1})()
+    adapter.engine = None
+    _configure_adapter_for_fisher(adapter, cfg)
+    assert adapter.cfg.max_batch_size == 1
 
 
 def test_config_fisher_batch_size_exceeds_samples_raises():

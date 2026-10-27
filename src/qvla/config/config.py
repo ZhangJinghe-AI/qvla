@@ -17,11 +17,15 @@ Design choices kept deliberately narrow:
   :data:`qvla.core.pipeline.ALLOWED_PIPELINES` (``clip``, ``smooth``,
   ``perm``, ``svd``, ``hadamard``, ``random_hadamard``; empty = none).
 * `act_scale_mode` ∈ {"per_step", "static", "dynamic"} — DiT may use any;
-  LLM must be ``dynamic`` (variable sequence length). ``per_step`` also
-  requires ``num_steps > 1``.
+  LLM must be ``dynamic`` except NVFP4 ``static`` (token-shared block-16
+  scales). NVFP4 DiT may use ``per_step`` (one block-16 table per denoise
+  step). ``per_step`` also requires ``num_steps > 1``.
 * `act_scale_granularity` ∈ {"per_channel", "per_token", "per_block"} —
   for static / per_step (default ``per_token``). Dynamic ``per_block`` uses
-  ``group_size`` as the activation block size. NVFP4 requires block size 16.
+  ``group_size`` as the per-token activation block size. NVFP4 ``static`` /
+  ``per_step`` also use ``per_block`` with ``group_size=16``, with one scale
+  shared across all tokens for each channel group (and per denoise step
+  when ``per_step``).
 """
 
 from __future__ import annotations
@@ -31,7 +35,7 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Literal
 
 WeightQuantizer = Literal["gptq", "rtn", "rtn_residual"]
-QuantFormat = Literal["int", "fp", "nvfp"]
+QuantFormat = Literal["int", "fp", "nvfp", "mxfp"]
 ActScaleMode = Literal["per_step", "static", "dynamic"]
 ActScaleGranularity = Literal["per_channel", "per_token", "per_block"]
 ActPercentileMode = Literal["inner", "cross"]
@@ -51,6 +55,7 @@ PipelineStep = Literal[
     "clip", "smooth", "perm", "svd", "hadamard", "random_hadamard"
 ]
 ActOutlierFitTokens = Literal["image", "image_lang_pad", "all", "skip_first"]
+ActOutlierChannelSelect = Literal["mad", "mean_std"]
 
 # Empty = no input transform. Opt into e.g. clip,hadamard or smooth via CLI.
 DEFAULT_PIPELINE: tuple[PipelineStep, ...] = ()
@@ -108,21 +113,23 @@ class ScopeConfig:
     weight_bits: int = 4
     # Number format for quantized weights: "int" (signed symmetric integer
     # grid, default), "fp" (E2M1 micro-float), "nvfp" (NVFP4 — E2M1 with
-    # per-block + per-tensor two-level scaling).
+    # per-block + per-tensor two-level scaling), "mxfp" (OCP MXFP4 — E2M1
+    # with UE8M0 per-block scale, block 32).
     weight_format: QuantFormat = "int"
     # Weight scale group size; also the dynamic activation block size when
-    # act_scale_granularity="per_block". NVFP4 requires 16.
+    # act_scale_granularity="per_block". NVFP4 requires 16; MXFP4 requires 32.
     group_size: int = 128
 
     # int4 by default; 16 means keep full precision (no activation quant).
     act_bits: int = 4
     # Number format for quantized activations: "int" (signed symmetric
-    # integer, default), "fp" (E2M1 micro-float, single-level scale), or
-    # "nvfp" (official NVFP4 online two-level; requires act_scale_mode=dynamic).
+    # integer, default), "fp" (E2M1 micro-float, single-level scale),
+    # "nvfp" (NVFP4 two-level; dynamic / static / per_step), or
+    # "mxfp" (OCP MXFP4; dynamic per-block only).
     act_format: QuantFormat = "int"
     act_scale_mode: ActScaleMode = "dynamic"
     act_scale_granularity: ActScaleGranularity = "per_token"
-    act_percentile: float = 99.9  # for static / per-step
+    act_percentile: float = 100.0  # for static / per-step; 100 = hard max (no trim)
     # ``inner``: per-dimension percentile over activation samples;
     # ``cross``: global cap on per-dimension maxes.
     act_percentile_mode: ActPercentileMode = "cross"
@@ -205,18 +212,45 @@ class ScopeConfig:
     act_outlier_std_k_up: float = 0.0
     # Which tokens enter the adaptive tip-clip statistic:
     # ``image`` / ``image_lang_pad`` (LLM) tip-clip those tokens and floor by
-    # max(|rest|); ``all`` tip-clips every token (no rest floor);
+    # max(|rest|); ``image`` ignores lang pad in the floor and in unselected
+    # hard amax (pad is still clipped at runtime if it exceeds that envelope).
+    # ``all`` tip-clips every token (no rest floor);
     # ``skip_first`` (DiT) tip-clips tokens after position 0 and floors by
     # that first token — GR00T ``cat(state, action)``.
     act_outlier_fit_tokens: ActOutlierFitTokens = "image_lang_pad"
     # Temporary old/new ablation switch. False preserves the original behavior
     # (mean+k·std on every channel). True first selects unusually large-amax
-    # channels with median+3*1.4826*MAD, then applies mean+k·std only there.
+    # channels, then applies mean+k·std only there. The selector is
+    # ``act_outlier_channel_select``.
     act_outlier_selective_channels: bool = False
+    # Outlier-channel selector. ``None`` only when selective channels is off.
+    # ``mad``: median+3*1.4826*MAD of per-channel hard amax.
+    # ``mean_std``: mean+3*std (population) of that same amax vector.
+    # Selective channels requires an explicit value. Neither method falls back.
+    act_outlier_channel_select: ActOutlierChannelSelect | None = None
     # Naive reviewer baseline. False keeps per-channel mean+k·std. True uses
     # one layer-wide mean+k·std over all tip |x|, then a_j=min(amax_j, c).
     # Requires std_k>0. Mutually exclusive with selective-channel clip.
     act_outlier_global: bool = False
+    # False: concatenate tip tokens, then one mean+k·std (original).
+    # True: fit mean+k·std on each forward, then max over forwards (DiT).
+    # Selective channels is independent. LLM True is not implemented.
+    act_outlier_per_sample_max: bool = False
+    # DiT only. ``0`` keeps the existing mean+k·std clip. ``>0`` (e.g. 1e-3)
+    # keeps that threshold only on channels whose predicted linear-output
+    # energy stays inside this fraction of the layer's output energy.
+    # Unselected channels keep hard amax. Requires per-step mean+k·std,
+    # fit_tokens='all', and forbids selective / global / per-sample-max /
+    # kappa / std_k schedule. No fallback to another clip.
+    act_outlier_output_budget: float = 0.0
+    # DiT output-budget only. When true, damage and signal use per-step
+    # action sensitivity g_c instead of weight-column energy.
+    act_outlier_action_sensitivity: bool = False
+    # ``0`` disables it. ``>0`` (e.g. 0.05) keeps mean+k·std only where the
+    # image-token lower median satisfies median(|x|)/amax(|x|) < ratio.
+    # Other channels keep hard amax. Requires fit_tokens='image'. LLM only.
+    # No fallback to MAD or to clipping every channel.
+    act_outlier_median_amax_ratio: float = 0.0
 
     def __post_init__(self) -> None:
         # Frozen dataclass — validation only, no mutation.
@@ -277,6 +311,78 @@ class ScopeConfig:
                 "act_outlier_std_k_up must be >= 0, got "
                 f"{self.act_outlier_std_k_up}."
             )
+        output_budget = float(self.act_outlier_output_budget)
+        if not math.isfinite(output_budget) or output_budget < 0.0:
+            raise ValueError(
+                "act_outlier_output_budget must be finite and >= 0, got "
+                f"{self.act_outlier_output_budget}."
+            )
+        if output_budget > 0.0:
+            if "clip" not in self.pipeline:
+                raise ValueError(
+                    "act_outlier_output_budget requires 'clip' in pipeline."
+                )
+            if float(self.act_outlier_std_k) <= 0.0:
+                raise ValueError(
+                    "act_outlier_output_budget requires act_outlier_std_k>0."
+                )
+            if (
+                float(self.act_outlier_kappa) > 0.0
+                or self.act_outlier_selective_channels
+                or self.act_outlier_global
+                or self.act_outlier_per_sample_max
+                or float(self.act_outlier_std_k_down) != 0.0
+                or float(self.act_outlier_std_k_up) != 0.0
+                or self.act_outlier_fit_tokens != "all"
+            ):
+                raise ValueError(
+                    "act_outlier_output_budget requires pooled mean+k·std on "
+                    "fit_tokens='all'. It rejects kappa, selective channels, "
+                    "global clip, per-sample max, std_k schedule, and "
+                    "skip_first. No fallback is used."
+                )
+        if self.act_outlier_action_sensitivity and output_budget <= 0.0:
+            raise ValueError(
+                "act_outlier_action_sensitivity requires "
+                "act_outlier_output_budget>0."
+            )
+        median_ratio = float(self.act_outlier_median_amax_ratio)
+        if (
+            not math.isfinite(median_ratio)
+            or median_ratio < 0.0
+            or median_ratio >= 1.0
+        ):
+            raise ValueError(
+                "act_outlier_median_amax_ratio must be in [0, 1), got "
+                f"{self.act_outlier_median_amax_ratio}."
+            )
+        if median_ratio > 0.0:
+            if "clip" not in self.pipeline:
+                raise ValueError(
+                    "act_outlier_median_amax_ratio requires 'clip' in pipeline."
+                )
+            if float(self.act_outlier_std_k) <= 0.0:
+                raise ValueError(
+                    "act_outlier_median_amax_ratio requires act_outlier_std_k>0."
+                )
+            if self.act_outlier_fit_tokens != "image":
+                raise ValueError(
+                    "act_outlier_median_amax_ratio requires "
+                    "act_outlier_fit_tokens='image', got "
+                    f"{self.act_outlier_fit_tokens!r}."
+                )
+            if (
+                self.act_outlier_selective_channels
+                or self.act_outlier_global
+                or self.act_outlier_per_sample_max
+                or float(self.act_outlier_kappa) > 0.0
+                or float(self.act_outlier_output_budget) > 0.0
+            ):
+                raise ValueError(
+                    "act_outlier_median_amax_ratio cannot be combined with "
+                    "selective channels, global clip, per-sample max, kappa, "
+                    "or output budget."
+                )
         if not (0.0 < float(self.act_outlier_bulk_percentile) < 100.0):
             raise ValueError(
                 "act_outlier_bulk_percentile must be in (0, 100), got "
@@ -325,6 +431,28 @@ class ScopeConfig:
                 "act_outlier_std_k>0; selective channel filtering is defined "
                 "only for the mean+k*std clip method."
             )
+        if self.act_outlier_channel_select not in (None, "mad", "mean_std"):
+            raise ValueError(
+                "act_outlier_channel_select must be 'mad' or 'mean_std', "
+                f"got {self.act_outlier_channel_select!r}."
+            )
+        if (
+            self.act_outlier_selective_channels
+            and self.act_outlier_channel_select is None
+        ):
+            raise ValueError(
+                "act_outlier_selective_channels=True requires "
+                "act_outlier_channel_select to be 'mad' or 'mean_std'."
+            )
+        if (
+            self.act_outlier_channel_select is not None
+            and not self.act_outlier_selective_channels
+        ):
+            raise ValueError(
+                "act_outlier_channel_select="
+                f"{self.act_outlier_channel_select!r} requires "
+                "act_outlier_selective_channels=True."
+            )
         if self.act_outlier_global and std_k <= 0.0:
             raise ValueError(
                 "act_outlier_global=True requires act_outlier_std_k>0; "
@@ -363,12 +491,12 @@ class ScopeConfig:
                 "act_scale_mode='per_step' requires num_steps > 1 "
                 f"(got num_steps={self.num_steps})."
             )
-        if self.weight_format not in ("int", "fp", "nvfp"):
+        if self.weight_format not in ("int", "fp", "nvfp", "mxfp"):
             raise ValueError(
-                f"weight_format must be 'int', 'fp', or 'nvfp', "
+                f"weight_format must be 'int', 'fp', 'nvfp', or 'mxfp', "
                 f"got {self.weight_format!r}."
             )
-        if self.weight_format in ("fp", "nvfp") and self.weight_bits != 4:
+        if self.weight_format in ("fp", "nvfp", "mxfp") and self.weight_bits != 4:
             raise ValueError(
                 f"weight_format={self.weight_format!r} only supports "
                 f"weight_bits=4, got {self.weight_bits}."
@@ -378,12 +506,17 @@ class ScopeConfig:
                 "weight_format='nvfp' requires group_size=16, "
                 f"got {self.group_size}."
             )
-        if self.act_format not in ("int", "fp", "nvfp"):
+        if self.weight_format == "mxfp" and self.group_size != 32:
             raise ValueError(
-                f"act_format must be 'int', 'fp', or 'nvfp', "
+                "weight_format='mxfp' requires group_size=32, "
+                f"got {self.group_size}."
+            )
+        if self.act_format not in ("int", "fp", "nvfp", "mxfp"):
+            raise ValueError(
+                f"act_format must be 'int', 'fp', 'nvfp', or 'mxfp', "
                 f"got {self.act_format!r}."
             )
-        if self.act_format in ("fp", "nvfp") and self.act_bits != 4:
+        if self.act_format in ("fp", "nvfp", "mxfp") and self.act_bits != 4:
             raise ValueError(
                 f"act_format={self.act_format!r} only supports "
                 f"act_bits=4, got {self.act_bits}."
@@ -393,26 +526,31 @@ class ScopeConfig:
                 "act_scale_granularity must be 'per_channel', 'per_token', "
                 f"or 'per_block', got {self.act_scale_granularity!r}."
             )
-        # Per-block scaling is a granularity choice shared by all number
-        # formats. It is computed online and uses group_size as the block size.
+        # Per-block: dynamic (all formats), or NVFP4 static / per_step.
         if self.act_scale_granularity == "per_block":
-            if self.act_scale_mode != "dynamic":
+            if self.act_scale_mode == "dynamic":
+                if self.group_size <= 0:
+                    raise ValueError(
+                        "act_scale_granularity='per_block' requires "
+                        f"group_size > 0, got {self.group_size}."
+                    )
+            elif not (
+                self.act_format == "nvfp"
+                and self.act_scale_mode in ("static", "per_step")
+            ):
                 raise ValueError(
                     "act_scale_granularity='per_block' requires "
-                    f"act_scale_mode='dynamic', got {self.act_scale_mode!r}."
-                )
-            if self.group_size <= 0:
-                raise ValueError(
-                    "act_scale_granularity='per_block' requires "
-                    f"group_size > 0, got {self.group_size}."
+                    "act_scale_mode='dynamic', or act_format='nvfp' with "
+                    "act_scale_mode in {'static','per_step'}; "
+                    f"got mode={self.act_scale_mode!r}, format={self.act_format!r}."
                 )
 
-        # NVFP4 adds stricter hardware-format constraints.
+        # NVFP4: dynamic online, or offline static / per_step (token-shared block-16).
         if self.act_format == "nvfp":
-            if self.act_scale_mode != "dynamic":
+            if self.act_scale_mode not in ("dynamic", "static", "per_step"):
                 raise ValueError(
-                    "act_format='nvfp' only supports act_scale_mode='dynamic' "
-                    f"(online per-token × block-16); got {self.act_scale_mode!r}."
+                    "act_format='nvfp' only supports act_scale_mode "
+                    f"'dynamic', 'static', or 'per_step'; got {self.act_scale_mode!r}."
                 )
             if self.act_scale_granularity != "per_block":
                 raise ValueError(
@@ -422,6 +560,24 @@ class ScopeConfig:
             if self.group_size != 16:
                 raise ValueError(
                     "act_format='nvfp' requires group_size=16, "
+                    f"got {self.group_size}."
+                )
+
+        # MXFP4: dynamic per-block-32 only (no offline act scales yet).
+        if self.act_format == "mxfp":
+            if self.act_scale_mode != "dynamic":
+                raise ValueError(
+                    "act_format='mxfp' only supports act_scale_mode='dynamic', "
+                    f"got {self.act_scale_mode!r}."
+                )
+            if self.act_scale_granularity != "per_block":
+                raise ValueError(
+                    "act_format='mxfp' requires act_scale_granularity='per_block' "
+                    f"(got {self.act_scale_granularity!r})."
+                )
+            if self.group_size != 32:
+                raise ValueError(
+                    "act_format='mxfp' requires group_size=32, "
                     f"got {self.group_size}."
                 )
 
@@ -485,6 +641,10 @@ class QVLAConfig:
     # Observations per differentiable Fisher forward. Pack build raises the
     # pi0.5 engine max_batch_size to at least this before build_model().
     fisher_batch_size: int = 1
+    # DiT action-sensitivity clip only. Calibration stays at batch size 1.
+    # Must divide num_samples. Default 8; lower it when a 3-camera prefix
+    # cannot hold the autograd graph.
+    action_sensitivity_batch_size: int = 8
 
     # Shared RNG seed for pack build (calibration noise + random Hadamard).
     build_seed: int = 0
@@ -492,17 +652,33 @@ class QVLAConfig:
     # 1 = single noise (legacy). Only DiT layers re-collect across noises;
     # LLM activations are noise-invariant and are hooked once.
     noise_ensemble_k: int = 1
-    # ``per_sample``: fresh noise per calibration sample; ``global``: one shared noise.
-    calibration_noise_mode: Literal["per_sample", "global"] = "per_sample"
+    # ``reproducible``: per-sample draws whose run id is ``build_seed``.
+    # ``per_sample``: same draws, but a new run id every build.
+    # ``global``: one shared noise.
+    calibration_noise_mode: Literal["per_sample", "global", "reproducible"] = "reproducible"
 
     def __post_init__(self) -> None:
         # Cross-scope constraints (ScopeConfig cannot know llm vs dit).
-        if self.llm.act_scale_mode != "dynamic":
+        llm = self.llm
+        llm_nvfp_static = (
+            llm.act_format == "nvfp"
+            and llm.act_scale_mode == "static"
+            and llm.act_scale_granularity == "per_block"
+        )
+        if llm.act_scale_mode != "dynamic" and not llm_nvfp_static:
             raise ValueError(
-                "LLM act_scale_mode must be 'dynamic' (variable sequence "
-                f"length; no denoise step axis); got {self.llm.act_scale_mode!r}."
+                "LLM act_scale_mode must be 'dynamic', or NVFP4 "
+                "'static' with per_block group_size=16 (token-shared "
+                f"block scales); got mode={llm.act_scale_mode!r}, "
+                f"format={llm.act_format!r}, "
+                f"granularity={llm.act_scale_granularity!r}."
             )
         dit = self.dit
+        if float(dit.act_outlier_median_amax_ratio) > 0.0:
+            raise ValueError(
+                "act_outlier_median_amax_ratio is LLM-only; "
+                f"got dit ratio={dit.act_outlier_median_amax_ratio}."
+            )
         if dit.clip_enabled:
             if int(dit.num_steps) <= 1:
                 raise ValueError(
@@ -512,22 +688,17 @@ class QVLAConfig:
             if float(dit.act_outlier_kappa) > 0.0:
                 raise ValueError(
                     "DiT clip does not allow act_outlier_kappa; use "
-                    "selective mean+k*std only."
+                    "mean+k*std only."
                 )
             if dit.act_outlier_global:
                 raise ValueError(
                     "DiT clip does not allow act_outlier_global; use "
-                    "selective mean+k*std only."
+                    "mean+k*std only."
                 )
             if float(dit.act_outlier_std_k) <= 0.0:
                 raise ValueError(
-                    "DiT clip requires act_outlier_std_k>0 (selective "
-                    f"mean+k*std); got {dit.act_outlier_std_k}."
-                )
-            if not dit.act_outlier_selective_channels:
-                raise ValueError(
-                    "DiT clip requires act_outlier_selective_channels=True; "
-                    "unselected channels must keep hard amax."
+                    "DiT clip requires act_outlier_std_k>0 "
+                    f"(mean+k*std); got {dit.act_outlier_std_k}."
                 )
             if dit.act_outlier_fit_tokens not in ("all", "skip_first"):
                 raise ValueError(
@@ -556,6 +727,19 @@ class QVLAConfig:
                 "act_outlier_std_k_down/up are DiT-only "
                 f"(got llm down={self.llm.act_outlier_std_k_down}, "
                 f"up={self.llm.act_outlier_std_k_up})."
+            )
+        if self.llm.act_outlier_per_sample_max:
+            raise NotImplementedError(
+                "LLM act_outlier_per_sample_max is not implemented."
+            )
+        if self.llm.act_outlier_action_sensitivity:
+            raise ValueError(
+                "act_outlier_action_sensitivity is DiT-only."
+            )
+        if float(self.llm.act_outlier_output_budget) > 0.0:
+            raise ValueError(
+                "act_outlier_output_budget is DiT-only; "
+                f"got llm budget={self.llm.act_outlier_output_budget}."
             )
 
     @classmethod
@@ -587,7 +771,7 @@ class QVLAConfig:
             group_size=128,
             act_bits=4,
             act_scale_mode="dynamic",
-            act_percentile=99.9,
+            act_percentile=100.0,
             num_steps=1,
             rotation_block_size=64,
             pipeline=DEFAULT_PIPELINE,
@@ -610,7 +794,7 @@ class QVLAConfig:
             group_size=128,
             act_bits=4,
             act_scale_mode="dynamic",
-            act_percentile=99.9,
+            act_percentile=100.0,
             num_steps=10,
             rotation_block_size=64,
             pipeline=DEFAULT_PIPELINE,
@@ -627,11 +811,16 @@ class QVLAConfig:
 
         Backbone: Qwen3-VL text layers (12 layers after truncation).
         Action head: DiT transformer blocks (16 layers, 4 denoise steps).
+        Even DiT blocks are cross-attn: ``to_k``/``to_v`` consume backbone
+        tokens once before the denoise loop, so they sit in the LLM scope.
+        Odd blocks are self-attn on ``state+action`` and stay in DiT.
         """
         llm = ScopeConfig(
             include_regex=(
                 r"backbone\.qwen3vl_model\.model\.language_model\.layers\.\d+\."
                 r"(qkv_proj|o_proj|mlp\.(gate_up_proj|down_proj))$"
+                r"|action_head\.model\.transformer_blocks\.\d*[02468]\."
+                r"attn1\.(to_k|to_v)$"
             ),
             exclude_regex=r".*(visual|embed|norm|lm_head|rotary).*",
             weight_quantizer="gptq",
@@ -639,7 +828,7 @@ class QVLAConfig:
             group_size=128,
             act_bits=4,
             act_scale_mode="dynamic",
-            act_percentile=99.9,
+            act_percentile=100.0,
             num_steps=1,
             rotation_block_size=64,
             pipeline=DEFAULT_PIPELINE,
@@ -651,7 +840,9 @@ class QVLAConfig:
         dit = ScopeConfig(
             include_regex=(
                 r"action_head\.model\.transformer_blocks\.\d+\."
-                r"(attn1\.(to_q|to_k|to_v|to_out)|ff\.(fc1|fc2))$"
+                r"(attn1\.(to_q|to_out)|ff\.(fc1|fc2))$"
+                r"|action_head\.model\.transformer_blocks\.\d*[13579]\."
+                r"attn1\.(to_k|to_v)$"
             ),
             exclude_regex=(
                 r".*(norm|timestep_encoder|action_encoder|state_encoder|"
@@ -662,7 +853,7 @@ class QVLAConfig:
             group_size=128,
             act_bits=4,
             act_scale_mode="dynamic",
-            act_percentile=99.9,
+            act_percentile=100.0,
             num_steps=4,
             rotation_block_size=64,
             pipeline=DEFAULT_PIPELINE,
@@ -724,6 +915,7 @@ class QVLAConfig:
 
 
 __all__ = [
+    "ActOutlierChannelSelect",
     "ActOutlierFitTokens",
     "ActPercentileMode",
     "ActScaleGranularity",

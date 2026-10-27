@@ -33,7 +33,9 @@ from qvla.core.pack import LayerPack, Pack
 from qvla.runtime import QuantLinear
 from qvla.core.quantize import (
     QuantizedWeight, dequantize, gptq_quantize, is_no_quant, no_quantize,
-    nvfp4_quantize_activation, quantize_weight, rtn_quantize,
+    mxfp4_quantize_activation, nvfp4_quantize_activation,
+    nvfp4_quantize_activation_static,
+    nvfp4_static_act_scales_from_channel_amax, quantize_weight, rtn_quantize,
     rtn_residual_quantize, symmetric_quant_range,
 )
 from qvla.build.collector import (
@@ -421,6 +423,28 @@ def test_classify_pi05_regexes():
     assert classify("paligemma_lm.lm_head", cfg) is None
 
 
+def test_classify_groot_cross_kv_is_llm_self_kv_is_dit():
+    cfg = QVLAConfig.groot_default()
+    assert classify(
+        "backbone.qwen3vl_model.model.language_model.layers.0.qkv_proj", cfg
+    ) == "llm"
+    assert classify(
+        "action_head.model.transformer_blocks.0.attn1.to_k", cfg
+    ) == "llm"
+    assert classify(
+        "action_head.model.transformer_blocks.14.attn1.to_v", cfg
+    ) == "llm"
+    assert classify(
+        "action_head.model.transformer_blocks.1.attn1.to_k", cfg
+    ) == "dit"
+    assert classify(
+        "action_head.model.transformer_blocks.0.attn1.to_q", cfg
+    ) == "dit"
+    assert classify(
+        "action_head.vl_self_attention.transformer_blocks.0.attn1.to_k", cfg
+    ) is None
+
+
 def test_list_target_modules_partitions_correctly():
     model = _TinyModel()
     cfg = QVLAConfig.pi05_default()
@@ -778,6 +802,51 @@ def test_nvfp_dynamic_act_forward():
     assert y.shape == (4, N)
 
 
+def test_nvfp_static_act_forward_uses_baked_scales():
+    torch.manual_seed(0)
+    K, N = 64, 32
+    W = torch.randn(N, K) * 0.05
+    qw = rtn_quantize(W, group_size=16, weight_format="nvfp")
+    channel_amax = torch.linspace(0.1, 2.0, K)
+    table = nvfp4_static_act_scales_from_channel_amax(channel_amax, group_size=16)
+    assert table.shape == (K // 16,)
+    layer_pack = LayerPack(
+        name="llm.layer",
+        scope="llm",
+        in_features=K,
+        out_features=N,
+        bias_present=False,
+        qweight=qw.qweight,
+        weight_scale=qw.weight_scale,
+        group_size=qw.group_size,
+        weight_bits=qw.weight_bits,
+        weight_format="nvfp",
+        weight_scale_2=qw.weight_scale_2,
+        rotation=identity_transform(K, 64),
+        act_bits=4,
+        act_format="nvfp",
+        act_scale_mode="static",
+        act_scale_granularity="per_block",
+        act_scale_table=table,
+        bias=None,
+        residual=None,
+    )
+    # Static NVFP does not need nvfp_activation_num_samples.
+    layer = QuantLinear(
+        layer_pack,
+        return_tuple=False,
+        skip_bias_add=False,
+        output_dtype=torch.float32,
+        device="cpu",
+    )
+    x = torch.randn(5, K)
+    y = layer(x)
+    assert y.shape == (5, N)
+    x_q, _ = layer._quantize_activation(x)
+    expected = nvfp4_quantize_activation_static(x, table, group_size=16)
+    assert torch.allclose(x_q, expected)
+
+
 def test_nvfp_dynamic_act_is_independent_across_samples():
     torch.manual_seed(0)
     fixed = torch.randn(3, 32)
@@ -801,15 +870,79 @@ def test_nvfp_dynamic_act_rejects_ambiguous_sample_boundaries():
         )
 
 
-def test_nvfp_act_rejects_static():
-    with pytest.raises(ValueError, match="dynamic"):
-        ScopeConfig(
-            group_size=16,
-            act_format="nvfp",
-            act_bits=4,
-            act_scale_mode="static",
-            act_scale_granularity="per_block",
+def test_nvfp_act_accepts_static_per_block():
+    cfg = ScopeConfig(
+        group_size=16,
+        act_format="nvfp",
+        act_bits=4,
+        act_scale_mode="static",
+        act_scale_granularity="per_block",
+    )
+    assert cfg.act_scale_mode == "static"
+    assert cfg.act_scale_granularity == "per_block"
+
+
+def test_nvfp_act_accepts_per_step():
+    cfg = ScopeConfig(
+        group_size=16,
+        act_format="nvfp",
+        act_bits=4,
+        act_scale_mode="per_step",
+        act_scale_granularity="per_block",
+        num_steps=10,
+    )
+    assert cfg.act_scale_mode == "per_step"
+    assert cfg.num_steps == 10
+
+
+def test_nvfp_per_step_act_forward_indexes_by_denoise_step():
+    torch.manual_seed(0)
+    K, N, steps = 64, 32, 3
+    W = torch.randn(N, K) * 0.05
+    qw = rtn_quantize(W, group_size=16, weight_format="nvfp")
+    rows = [
+        nvfp4_static_act_scales_from_channel_amax(
+            torch.linspace(0.1 * (s + 1), 1.0 * (s + 1), K), group_size=16
         )
+        for s in range(steps)
+    ]
+    table = torch.stack(rows, dim=0)
+    layer_pack = LayerPack(
+        name="dit.layer",
+        scope="dit",
+        in_features=K,
+        out_features=N,
+        bias_present=False,
+        qweight=qw.qweight,
+        weight_scale=qw.weight_scale,
+        group_size=qw.group_size,
+        weight_bits=qw.weight_bits,
+        weight_format="nvfp",
+        weight_scale_2=qw.weight_scale_2,
+        rotation=identity_transform(K, 64),
+        act_bits=4,
+        act_format="nvfp",
+        act_scale_mode="per_step",
+        act_scale_granularity="per_block",
+        act_scale_table=table,
+        bias=None,
+        residual=None,
+    )
+    layer = QuantLinear(
+        layer_pack,
+        return_tuple=False,
+        skip_bias_add=False,
+        output_dtype=torch.float32,
+        device="cpu",
+    )
+    x = torch.randn(4, K)
+    for s in range(steps):
+        x_q, _ = layer._quantize_activation(x)
+        expected = nvfp4_quantize_activation_static(x, table[s], group_size=16)
+        assert torch.allclose(x_q, expected)
+        layer._step_counter += 1
+    y = layer(x)
+    assert y.shape == (4, N)
 
 
 def test_nvfp_requires_per_block():
@@ -934,3 +1067,156 @@ def test_llm_act_scale_mode_must_be_dynamic():
         dit=ScopeConfig(act_scale_mode="per_step", num_steps=10),
     )
     assert cfg.dit.act_scale_mode == "per_step"
+    # LLM NVFP4 static per_block is allowed (token-shared block scales).
+    cfg_nvfp = QVLAConfig(
+        llm=ScopeConfig(
+            group_size=16,
+            weight_format="nvfp",
+            act_format="nvfp",
+            act_bits=4,
+            act_scale_mode="static",
+            act_scale_granularity="per_block",
+        ),
+        dit=ScopeConfig(
+            group_size=16,
+            weight_format="nvfp",
+            act_format="nvfp",
+            act_bits=4,
+            act_scale_mode="per_step",
+            act_scale_granularity="per_block",
+            num_steps=10,
+        ),
+    )
+    assert cfg_nvfp.llm.act_scale_mode == "static"
+    assert cfg_nvfp.dit.act_scale_mode == "per_step"
+
+
+# --------------------------------------------------------------------------- #
+# MXFP4 (OCP, dynamic per-block-32 only)                                      #
+# --------------------------------------------------------------------------- #
+
+
+def test_mxfp_dynamic_act_forward():
+    K, N = 64, 32
+    W = torch.randn(N, K) * 0.05
+    qw = rtn_quantize(W, group_size=32, weight_format="mxfp")
+    assert qw.weight_format == "mxfp"
+    assert qw.weight_scale_2 is None
+    assert qw.weight_scale.shape == (N, K // 32)
+    layer_pack = LayerPack(
+        name="llm.layer",
+        scope="llm",
+        in_features=K,
+        out_features=N,
+        bias_present=False,
+        qweight=qw.qweight,
+        weight_scale=qw.weight_scale,
+        group_size=qw.group_size,
+        weight_bits=qw.weight_bits,
+        weight_format="mxfp",
+        weight_scale_2=None,
+        rotation=identity_transform(K, 64),
+        act_bits=4,
+        act_format="mxfp",
+        act_scale_mode="dynamic",
+        act_scale_granularity="per_block",
+        act_scale_table=None,
+        bias=None,
+        residual=None,
+    )
+    layer = QuantLinear(
+        layer_pack,
+        return_tuple=False,
+        skip_bias_add=False,
+        output_dtype=torch.float32,
+        device="cpu",
+    )
+    y = layer(torch.randn(4, K))
+    assert y.shape == (4, N)
+
+
+def test_mxfp_act_rejects_static_and_per_step():
+    with pytest.raises(ValueError, match="dynamic"):
+        ScopeConfig(
+            group_size=32,
+            act_format="mxfp",
+            act_bits=4,
+            act_scale_mode="static",
+            act_scale_granularity="per_block",
+        )
+    with pytest.raises(ValueError, match="dynamic"):
+        ScopeConfig(
+            group_size=32,
+            act_format="mxfp",
+            act_bits=4,
+            act_scale_mode="per_step",
+            act_scale_granularity="per_block",
+            num_steps=10,
+        )
+
+
+def test_mxfp_requires_group_size_32():
+    with pytest.raises(ValueError, match="group_size=32"):
+        ScopeConfig(
+            act_format="mxfp",
+            act_bits=4,
+            act_scale_mode="dynamic",
+            act_scale_granularity="per_block",
+        )
+    cfg = ScopeConfig(
+        group_size=32,
+        weight_format="mxfp",
+        act_format="mxfp",
+        act_bits=4,
+        act_scale_mode="dynamic",
+        act_scale_granularity="per_block",
+    )
+    assert cfg.group_size == 32
+    W = torch.randn(8, 64)
+    with pytest.raises(ValueError, match="group_size=32"):
+        rtn_quantize(W, group_size=16, weight_format="mxfp")
+    with pytest.raises(ValueError, match="group_size=32"):
+        gptq_quantize(
+            W,
+            torch.eye(64),
+            group_size=16,
+            weight_format="mxfp",
+        )
+
+
+def test_mxfp_gptq_and_roundtrip():
+    W = torch.randn(8, 64) * 0.05
+    H = torch.eye(64)
+    qw = gptq_quantize(W, H, group_size=32, weight_format="mxfp")
+    assert qw.weight_format == "mxfp"
+    assert qw.weight_scale_2 is None
+    recon = dequantize(qw)
+    assert recon.shape == W.shape
+    # Activation path is independent per token (no sample-global scale).
+    x = torch.randn(3, 64)
+    out = mxfp4_quantize_activation(x, group_size=32)
+    assert out.shape == x.shape
+
+
+def test_mxfp_qvla_config_dynamic_ok():
+    cfg = QVLAConfig(
+        llm=ScopeConfig(
+            group_size=32,
+            weight_format="mxfp",
+            act_format="mxfp",
+            act_bits=4,
+            act_scale_mode="dynamic",
+            act_scale_granularity="per_block",
+        ),
+        dit=ScopeConfig(
+            group_size=32,
+            weight_format="mxfp",
+            act_format="mxfp",
+            act_bits=4,
+            act_scale_mode="dynamic",
+            act_scale_granularity="per_block",
+            num_steps=10,
+        ),
+    )
+    assert cfg.llm.act_format == "mxfp"
+    assert cfg.dit.act_format == "mxfp"

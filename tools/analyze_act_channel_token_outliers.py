@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Locate activation outlier channels and classify which tokens cause them.
 
-For target LLM linears matching ``--layer-regex`` (one or many), collects
-pre-linear activations on calibration samples, then for each linear:
+For target LLM linears matching ``--layer-regex`` (one or many), runs
+calibration samples, then for each linear:
 
 * writes a scatter of per-channel outlier clip % (all channels)
 * for the worst ``--top-channels`` (by ``--top-by amax`` or ``clip``), prints
@@ -14,13 +14,18 @@ Token labels::
 
 Outlier rule (matches QVLA adaptive act_clip; pick exactly one method)::
 
-    tip = tokens selected by --fit-tokens
-          (default image_lang_pad; choices: image|image_lang_pad|all)
+    tip / rest from --fit-tokens (default image_lang_pad)::
+          image (pi05): tip=image, rest=task/state/action; lang_pad is in
+            neither and does **not** floor a_j (same as adapter (tip, rest))
+          image (groot): tip=image, rest=complement (pad floors; adapter
+            returns a single mask)
+          image_lang_pad: tip=image+lang_pad, rest=complement
+          all: every token, no rest floor
     A) κ × P_β:  tip_thr = κ · P_β(|x_tip|)
     B) mean+k·std: tip_thr = μ + k · σ  (|x_tip|; population std)
     a_j = min(max(|x_tip|), tip_thr)
-    a_j = max(a_j, max(|x_rest|))   # floor so task/state/action are not clipped
-    outlier iff |x| > a_j
+    a_j = max(a_j, max(|x_rest|))   # rest floor only; ignored tokens excluded
+    outlier iff |x| > a_j   # pad can still clip at runtime
 
 Default: ``--outlier-kappa/--outlier-std-k/--outlier-bulk-percentile`` are all
 ``0`` (off). Enable exactly one method by setting its args ``>0``:
@@ -29,6 +34,13 @@ Default: ``--outlier-kappa/--outlier-std-k/--outlier-bulk-percentile`` are all
 * mean+k·std: ``--outlier-std-k 3``
 
 Tip scope is set by ``--fit-tokens`` (default ``image_lang_pad``).
+
+``--outlier-std-k`` does **not** store the concatenated activation matrix.
+Pass 1 pools tip tokens with Welford (population mean / std, same rule as
+QVLA's streamed act_clip) plus rest-floor and per-channel amax. Pass 2
+re-forwards the same samples to count clip % and keep only the plotted
+channels. That is the same samples twice, not a hold-out split. ``κ×P_β``
+still materializes activations (percentile needs the values).
 
 Supports ``--model pi05`` and ``--model groot_n17``.
 
@@ -44,14 +56,24 @@ GR00T-N1.7 VLM layout (per sample, Qwen3-VL)::
 
 Example::
 
-    # pi0.5 — κ × P95
+    # pi0.5 — mean+3σ, image tip, pad ignored
     CUDA_VISIBLE_DEVICES=4 uv run python tools/analyze_act_channel_token_outliers.py \\
         --model pi05 \\
         --checkpoint /data/share/pi05_libero_finetuned_v044 \\
-        --calibration-data ../calibration_data/libero_goal_30_7_demo.npz \\
+        --calibration-data ../calibration_data/libero_object_30_7_demo.npz \\
         --num-samples 8 \\
         --layer-regex 'paligemma_lm\\.layers\\.\\d+\\.mlp\\.down_proj$' \\
-        --outlier-kappa 2 --outlier-bulk-percentile 95
+        --outlier-std-k 3 --fit-tokens image
+
+    # Fit on 120, draw image_outliers.png for the first 8 of the 30-sample file.
+    CUDA_VISIBLE_DEVICES=4 uv run python tools/analyze_act_channel_token_outliers.py \\
+        --model pi05 \\
+        --checkpoint /data/share/pi05_libero_finetuned_v044 \\
+        --calibration-data ../calibration_data/libero_object_120_7_demo.npz \\
+        --num-samples 120 \\
+        --plot-calibration-data ../calibration_data/libero_object_30_7_demo.npz \\
+        --plot-num-samples 8 \\
+        --outlier-std-k 3 --fit-tokens image
 
     # GR00T-N1.7 — mean + 3·std
     CUDA_VISIBLE_DEVICES=4 uv run python tools/analyze_act_channel_token_outliers.py \\
@@ -92,6 +114,7 @@ from qvla.config import QVLAConfig  # noqa: E402
 from qvla.core.clip import (  # noqa: E402
     channel_outlier_bulk_kappa_amax,
     channel_outlier_mean_std_amax,
+    select_channels_by_robust_amax,
 )
 from qvla.runtime import list_target_modules  # noqa: E402
 
@@ -141,6 +164,8 @@ class SampleMeta:
     patches_per_image: tuple[int, ...] = ()
     # Per-image merged (grid_h, grid_w); empty → derive square grid from patches.
     image_grids: tuple[tuple[int, int], ...] = ()
+    # False → included in the clip fit, omitted from image_outliers.png.
+    for_plot: bool = True
 
 
 def _setup_logging(verbosity: int) -> None:
@@ -474,7 +499,18 @@ def _pixel_values_to_uint8(pixel_values: torch.Tensor) -> np.ndarray:
 def _install_act_hooks(
     layers: list[tuple[str, torch.nn.Module]],
     chunks: dict[str, list[torch.Tensor]],
+    *,
+    on_act=None,
+    label_box: dict | None = None,
 ):
+    """Pre-hooks. ``on_act is None`` stores full rows; otherwise reduces in place.
+
+    ``on_act(layer_name, flat, labels)`` sees one sample's ``(T, K)`` activation
+    and must not keep ``flat``. ``label_box['labels']`` is set by the collector
+    before the forward; trailing pad is extended to ``T`` on the first layer.
+    """
+    hits = {name: 0 for name, _ in layers}
+
     def _make_hook(layer_name: str):
         def hook(_mod, inputs):
             if not inputs or not torch.is_tensor(inputs[0]):
@@ -484,15 +520,125 @@ def _install_act_hooks(
                 raise RuntimeError(
                     f"{layer_name}: expected ndim>=2, got {tuple(x.shape)}."
                 )
-            chunks[layer_name].append(
-                x.reshape(-1, x.shape[-1]).detach().to(torch.float32).cpu()
-            )
+            flat = x.reshape(-1, x.shape[-1]).detach()
+            hits[layer_name] += 1
+            if on_act is None:
+                chunks[layer_name].append(flat.to(dtype=torch.float32).cpu())
+                return
+            if label_box is None or label_box.get("labels") is None:
+                raise RuntimeError(
+                    f"{layer_name}: streaming hook missing token labels."
+                )
+            n = int(flat.shape[0])
+            prev = label_box.get("n_tokens")
+            if prev is None:
+                label_box["n_tokens"] = n
+            elif int(prev) != n:
+                raise RuntimeError(
+                    f"{layer_name}: activation tokens={n} != {prev} "
+                    "from a sibling layer in this sample."
+                )
+            labs = label_box["labels"]
+            if len(labs) != n:
+                label_box["labels"] = _extend_labels_to_length(list(labs), n)
+            on_act(layer_name, flat, label_box["labels"])
 
         return hook
 
-    return [
+    handles = [
         module.register_forward_pre_hook(_make_hook(name)) for name, module in layers
     ]
+    return handles, hits
+
+
+def _pi05_batch_key(batch: dict) -> bytes:
+    """Identity of one pi05 calibration sample (image, wrist, state, task)."""
+    images = batch.get("images")
+    if not isinstance(images, dict) or "image" not in images or "wrist_image" not in images:
+        raise RuntimeError(
+            "Plot-sample matching expects pi05 batches with "
+            "images.image and images.wrist_image."
+        )
+    image = np.ascontiguousarray(images["image"], dtype=np.uint8)
+    wrist = np.ascontiguousarray(images["wrist_image"], dtype=np.uint8)
+    state = np.ascontiguousarray(batch["states"], dtype=np.float32)
+    task = str(batch.get("task_description", "")).encode()
+    return b"\0".join((image.tobytes(), wrist.tobytes(), state.tobytes(), task))
+
+
+def _plot_sample_keys(path: str, num_samples: int) -> set[bytes]:
+    """Leading ``num_samples`` of a calibration npz, in file order."""
+    from qvla.calibration.file import load_calibration_dataset
+
+    batches, _meta = load_calibration_dataset(path)
+    if num_samples < 1:
+        raise SystemExit("--plot-num-samples must be >= 1.")
+    if num_samples > len(batches):
+        raise SystemExit(
+            f"--plot-num-samples={num_samples} exceeds {path} ({len(batches)} samples)."
+        )
+    keys = [_pi05_batch_key(batch) for batch in batches[:num_samples]]
+    if len(set(keys)) != len(keys):
+        raise RuntimeError(
+            f"First {num_samples} plot samples in {path} are not unique."
+        )
+    return set(keys)
+
+
+def _check_plot_samples(
+    metas: list[SampleMeta], plot_keys: set[bytes] | None
+) -> None:
+    if plot_keys is None:
+        return
+    idxs = [meta.sample_index for meta in metas if meta.for_plot]
+    if len(idxs) != len(plot_keys):
+        raise RuntimeError(
+            f"Matched {len(idxs)} plot samples in the fit set, expected "
+            f"{len(plot_keys)}. Each leading sample of --plot-calibration-data "
+            "must appear in --calibration-data."
+        )
+    print(f"image_outliers.png fit-set indices: {idxs}")
+
+
+def _take_plot_tokens(
+    col: torch.Tensor,
+    mask: torch.Tensor,
+    metas: list[SampleMeta],
+    *,
+    sample_order: list[int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, list[SampleMeta]]:
+    """Keep tokens for plotted samples.
+
+    ``sample_order`` is the row order in ``image_outliers.png``. When omitted,
+    every ``for_plot`` sample is kept in fit-set order.
+    """
+    offset = 0
+    spans: dict[int, tuple[slice, SampleMeta]] = {}
+    for meta in metas:
+        sl = slice(offset, offset + meta.n_per_sample)
+        spans[meta.sample_index] = (sl, meta)
+        offset += meta.n_per_sample
+    if offset != int(col.shape[0]) or offset != int(mask.shape[0]):
+        raise RuntimeError(
+            f"token length {int(col.shape[0])} != metas covering {offset}."
+        )
+    if sample_order is None:
+        order = [meta.sample_index for meta in metas if meta.for_plot]
+    else:
+        order = list(sample_order)
+    cols: list[torch.Tensor] = []
+    masks: list[torch.Tensor] = []
+    kept: list[SampleMeta] = []
+    for sample_index in order:
+        if sample_index not in spans:
+            raise RuntimeError(f"plot sample {sample_index} is not in the fit set.")
+        sl, meta = spans[sample_index]
+        cols.append(col[sl])
+        masks.append(mask[sl])
+        kept.append(meta)
+    if not kept:
+        raise RuntimeError("No samples selected for image_outliers.png.")
+    return torch.cat(cols), torch.cat(masks), kept
 
 
 def _collect_layers(
@@ -502,15 +648,34 @@ def _collect_layers(
     *,
     num_samples: int,
     model_kind: str,
+    on_act=None,
+    plot_keys: set[bytes] | None = None,
+    store_images: bool = True,
 ) -> tuple[dict[str, torch.Tensor], list[SampleMeta]]:
-    """One calib pass; return ``{name: activation[T,K]}`` and shared sample metas."""
+    """One calib pass.
+
+    ``on_act is None`` returns ``{name: activation[T,K]}``. Otherwise each
+    sample is reduced in the hook and the activation dict is empty.
+    """
     if model_kind == "pi05":
         return _collect_layers_pi05(
-            adapter, model, layers, num_samples=num_samples
+            adapter,
+            model,
+            layers,
+            num_samples=num_samples,
+            on_act=on_act,
+            plot_keys=plot_keys,
+            store_images=store_images,
         )
     if model_kind == "groot_n17":
         return _collect_layers_groot(
-            adapter, model, layers, num_samples=num_samples
+            adapter,
+            model,
+            layers,
+            num_samples=num_samples,
+            on_act=on_act,
+            plot_keys=plot_keys,
+            store_images=store_images,
         )
     raise ValueError(f"Unsupported model_kind={model_kind!r}.")
 
@@ -521,6 +686,9 @@ def _collect_layers_pi05(
     layers: list[tuple[str, torch.nn.Module]],
     *,
     num_samples: int,
+    on_act=None,
+    plot_keys: set[bytes] | None = None,
+    store_images: bool = True,
 ) -> tuple[dict[str, torch.Tensor], list[SampleMeta]]:
     """pi0.5: contiguous ``[image | lang | pad]`` prefix."""
     if not layers:
@@ -532,12 +700,19 @@ def _collect_layers_pi05(
     num_patches = int(sched.cfg.vision.num_patches)
     chunks: dict[str, list[torch.Tensor]] = {name: [] for name, _ in layers}
     metas: list[SampleMeta] = []
+    label_box: dict = {"labels": None, "n_tokens": None}
 
-    handles = _install_act_hooks(layers, chunks)
+    handles, hits = _install_act_hooks(
+        layers, chunks, on_act=on_act, label_box=label_box
+    )
     try:
         n_seen = 0
         for batch in adapter.iter_calibration_batches(num_samples):
             before = {name: len(chunks[name]) for name, _ in layers}
+            for name, _ in layers:
+                hits[name] = 0
+            label_box["labels"] = None
+            label_box["n_tokens"] = None
             request = build_pi05_request(
                 adapter._processor, batch, state_dim=adapter.cfg.state_dim
             )
@@ -554,23 +729,9 @@ def _collect_layers_pi05(
                 raise RuntimeError(
                     f"Sample {n_seen}: images={images.shape[0]} != num_images={num_images}."
                 )
-
-            adapter.forward_for_calibration(
-                model, batch, step_callback=lambda _s: None
-            )
-            for name, _ in layers:
-                got = len(chunks[name]) - before[name]
-                if got != 1:
-                    raise RuntimeError(
-                        f"{name}: expected 1 activation chunk for sample "
-                        f"{n_seen}, got {got}."
-                    )
-                act = chunks[name][-1]
-                if act.shape[0] != n_ps:
-                    raise RuntimeError(
-                        f"{name} sample {n_seen}: activation tokens={act.shape[0]} != "
-                        f"n_per_sample={n_ps} (lang_len={lang_len}, n_img={n_img})."
-                    )
+            for_plot = plot_keys is None or _pi05_batch_key(batch) in plot_keys
+            if not (store_images and for_plot):
+                images = np.zeros((num_images, 1, 1, 3), dtype=np.uint8)
             labels = _label_prefix_tokens(
                 tokenizer=tokenizer,
                 prompt=prompt,
@@ -580,6 +741,35 @@ def _collect_layers_pi05(
                 lang_len=lang_len,
                 n_per_sample=n_ps,
             )
+            label_box["labels"] = labels
+
+            adapter.forward_for_calibration(
+                model, batch, step_callback=lambda _s: None
+            )
+            for name, _ in layers:
+                if on_act is None:
+                    got = len(chunks[name]) - before[name]
+                    if got != 1:
+                        raise RuntimeError(
+                            f"{name}: expected 1 activation chunk for sample "
+                            f"{n_seen}, got {got}."
+                        )
+                    act = chunks[name][-1]
+                    if act.shape[0] != n_ps:
+                        raise RuntimeError(
+                            f"{name} sample {n_seen}: activation tokens={act.shape[0]} != "
+                            f"n_per_sample={n_ps} (lang_len={lang_len}, n_img={n_img})."
+                        )
+                elif hits[name] != 1:
+                    raise RuntimeError(
+                        f"{name}: expected 1 activation chunk for sample "
+                        f"{n_seen}, got {hits[name]}."
+                    )
+            if on_act is not None and int(label_box["n_tokens"]) != n_ps:
+                raise RuntimeError(
+                    f"sample {n_seen}: activation tokens={label_box['n_tokens']} != "
+                    f"n_per_sample={n_ps} (lang_len={lang_len}, n_img={n_img})."
+                )
             metas.append(
                 SampleMeta(
                     sample_index=n_seen,
@@ -595,6 +785,7 @@ def _collect_layers_pi05(
                     patches_per_image=tuple(
                         num_patches for _ in range(num_images)
                     ),
+                    for_plot=for_plot,
                 )
             )
             n_seen += 1
@@ -604,6 +795,8 @@ def _collect_layers_pi05(
         for handle in handles:
             handle.remove()
 
+    if on_act is not None:
+        return {}, metas
     activations = {
         name: torch.cat(chunks[name], dim=0) for name, _ in layers
     }
@@ -616,6 +809,9 @@ def _collect_layers_groot(
     layers: list[tuple[str, torch.nn.Module]],
     *,
     num_samples: int,
+    on_act=None,
+    plot_keys: set[bytes] | None = None,
+    store_images: bool = True,
 ) -> tuple[dict[str, torch.Tensor], list[SampleMeta]]:
     """GR00T-N1.7: Qwen3-VL interleaved image tokens + left/right pad."""
     if not layers:
@@ -625,12 +821,19 @@ def _collect_layers_groot(
     merge_size = int(qwen.model.visual.spatial_merge_size)
     chunks: dict[str, list[torch.Tensor]] = {name: [] for name, _ in layers}
     metas: list[SampleMeta] = []
+    label_box: dict = {"labels": None, "n_tokens": None}
 
-    handles = _install_act_hooks(layers, chunks)
+    handles, hits = _install_act_hooks(
+        layers, chunks, on_act=on_act, label_box=label_box
+    )
     try:
         n_seen = 0
         for batch in adapter.iter_calibration_batches(num_samples):
             before = {name: len(chunks[name]) for name, _ in layers}
+            for name, _ in layers:
+                hits[name] = 0
+            label_box["labels"] = None
+            label_box["n_tokens"] = None
             request = build_groot_request(
                 adapter._processor, batch, device=adapter.cfg.device
             )
@@ -656,6 +859,9 @@ def _collect_layers_groot(
                     f"Sample {n_seen}: display images={images.shape[0]} != "
                     f"num_images={num_images} from image_grid_thw."
                 )
+            for_plot = plot_keys is None or _pi05_batch_key(batch) in plot_keys
+            if not (store_images and for_plot):
+                images = np.zeros((num_images, 1, 1, 3), dtype=np.uint8)
 
             labels = _label_groot_tokens(
                 input_ids=input_ids[0],
@@ -664,26 +870,40 @@ def _collect_layers_groot(
                 patches_per_image=ppi,
             )
             lang_len = int((attention_mask[0] != 0).sum().item())
+            label_box["labels"] = labels
 
             adapter.forward_for_calibration(
                 model, batch, step_callback=lambda _s: None
             )
             n_ps = None
             for name, _ in layers:
-                got = len(chunks[name]) - before[name]
-                if got != 1:
+                if on_act is None:
+                    got = len(chunks[name]) - before[name]
+                    if got != 1:
+                        raise RuntimeError(
+                            f"{name}: expected 1 activation chunk for sample "
+                            f"{n_seen}, got {got}."
+                        )
+                    act = chunks[name][-1]
+                    if n_ps is None:
+                        n_ps = int(act.shape[0])
+                    elif int(act.shape[0]) != n_ps:
+                        raise RuntimeError(
+                            f"{name} sample {n_seen}: activation tokens="
+                            f"{act.shape[0]} != {n_ps} from sibling layer."
+                        )
+                elif hits[name] != 1:
                     raise RuntimeError(
                         f"{name}: expected 1 activation chunk for sample "
-                        f"{n_seen}, got {got}."
+                        f"{n_seen}, got {hits[name]}."
                     )
-                act = chunks[name][-1]
-                if n_ps is None:
-                    n_ps = int(act.shape[0])
-                elif int(act.shape[0]) != n_ps:
+            if on_act is not None:
+                if label_box["n_tokens"] is None:
                     raise RuntimeError(
-                        f"{name} sample {n_seen}: activation tokens="
-                        f"{act.shape[0]} != {n_ps} from sibling layer."
+                        f"sample {n_seen}: streaming hook saw no activations."
                     )
+                n_ps = int(label_box["n_tokens"])
+                labels = list(label_box["labels"])
             assert n_ps is not None
             labels = _extend_labels_to_length(labels, n_ps)
             metas.append(
@@ -700,6 +920,7 @@ def _collect_layers_groot(
                     images=images,
                     patches_per_image=tuple(ppi),
                     image_grids=tuple(grids),
+                    for_plot=for_plot,
                 )
             )
             n_seen += 1
@@ -709,6 +930,8 @@ def _collect_layers_groot(
         for handle in handles:
             handle.remove()
 
+    if on_act is not None:
+        return {}, metas
     activations = {
         name: torch.cat(chunks[name], dim=0) for name, _ in layers
     }
@@ -743,16 +966,166 @@ def _all_labels(metas: list[SampleMeta]) -> list[str]:
     return out
 
 
-def _channel_outliers(
-    activation: torch.Tensor,
-    *,
-    top_k: int,
+class _StdKStream:
+    """Online tip |x| Welford + rest floor + full-token amax.
+
+    Chunk merges match QVLA's collector: population variance ``m2 / n``,
+    ``a_j = max(min(tip_amax, mean + k·std), rest_amax)``.
+    """
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.mean: torch.Tensor | None = None
+        self.m2: torch.Tensor | None = None
+        self.tip_amax: torch.Tensor | None = None
+        self.rest_amax: torch.Tensor | None = None
+        self.token_amax: torch.Tensor | None = None
+        self.token_n = 0
+
+    def update(
+        self,
+        act: torch.Tensor,
+        labels: list[str],
+        *,
+        fit_tokens: str,
+        model_kind: str,
+    ) -> None:
+        if act.ndim != 2:
+            raise ValueError(f"Expected (T,K), got {tuple(act.shape)}.")
+        abs_x = act.detach().to(dtype=torch.float32).abs()
+        if int(abs_x.shape[0]) != len(labels):
+            raise RuntimeError(
+                f"activation tokens={int(abs_x.shape[0])} != labels={len(labels)}."
+            )
+        row_amax = abs_x.amax(dim=0).cpu()
+        if self.token_amax is None:
+            self.token_amax = row_amax
+        else:
+            torch.maximum(self.token_amax, row_amax, out=self.token_amax)
+        self.token_n += int(abs_x.shape[0])
+
+        tip_keep, rest_keep = _tip_rest_masks(
+            labels, fit_tokens=fit_tokens, model_kind=model_kind
+        )
+        tip_keep = tip_keep.to(device=abs_x.device)
+        if bool(tip_keep.any().item()):
+            self._welford(abs_x[tip_keep])
+        if rest_keep is not None:
+            rest_keep = rest_keep.to(device=abs_x.device)
+            if bool(rest_keep.any().item()):
+                rest_max = abs_x[rest_keep].amax(dim=0).cpu()
+                if self.rest_amax is None:
+                    self.rest_amax = rest_max
+                else:
+                    torch.maximum(self.rest_amax, rest_max, out=self.rest_amax)
+
+    def _welford(self, tip: torch.Tensor) -> None:
+        t = int(tip.shape[0])
+        if t < 1:
+            raise RuntimeError("tip chunk is empty.")
+        b_mean_g = tip.mean(dim=0)
+        b_mean = b_mean_g.cpu()
+        b_m2 = (tip - b_mean_g).square().sum(dim=0).cpu()
+        b_amax = tip.amax(dim=0).cpu()
+        if self.n == 0:
+            self.mean = b_mean
+            self.m2 = b_m2
+            self.tip_amax = b_amax
+            self.n = t
+            return
+        assert self.mean is not None and self.m2 is not None and self.tip_amax is not None
+        delta = b_mean - self.mean
+        new_n = self.n + t
+        self.mean = self.mean + delta * (t / new_n)
+        self.m2 = self.m2 + b_m2 + delta.square() * (self.n * t / new_n)
+        torch.maximum(self.tip_amax, b_amax, out=self.tip_amax)
+        self.n = new_n
+
+    def fit(self, std_k: float) -> tuple[torch.Tensor, torch.Tensor, str]:
+        """Return ``(clip_level, rest_max, tip_detail)``."""
+        std_k = float(std_k)
+        if std_k <= 0.0:
+            raise RuntimeError("std-k stream fit requires std_k>0.")
+        if self.n < 2 or self.mean is None or self.m2 is None or self.tip_amax is None:
+            raise RuntimeError(
+                f"mean+std tip-clip needs >= 2 tip tokens, got T={self.n}."
+            )
+        std = (self.m2 / self.n).clamp_min(0.0).sqrt()
+        tip_clip = torch.minimum(self.tip_amax, self.mean + std_k * std)
+        if self.rest_amax is None:
+            rest = torch.zeros_like(tip_clip)
+            clip = tip_clip
+        else:
+            rest = self.rest_amax
+            clip = torch.maximum(tip_clip, rest)
+        mean0 = float(self.mean[0].item())
+        std0 = float(std[0].item())
+        detail = (
+            f"mean={mean0:.4g} std={std0:.4g} → mean+{std_k:g}·std="
+            f"{mean0 + std_k * std0:.4g}"
+        )
+        return clip, rest, detail
+
+
+class _ClipReplay:
+    """Second forward: clip-% counts, optionally a few channel columns."""
+
+    def __init__(
+        self, clip_level: torch.Tensor, channels: list[int] | None
+    ) -> None:
+        self.clip_level = clip_level.detach().to(dtype=torch.float32).cpu()
+        self.channels = channels
+        self.exceed = torch.zeros(self.clip_level.numel(), dtype=torch.int64)
+        self.n = 0
+        self.parts: list[torch.Tensor] = []
+
+    def update(
+        self,
+        act: torch.Tensor,
+        labels: list[str],
+        *,
+        fit_tokens: str,
+        model_kind: str,
+    ) -> None:
+        del fit_tokens, model_kind
+        if act.ndim != 2:
+            raise ValueError(f"Expected (T,K), got {tuple(act.shape)}.")
+        abs_x = act.detach().to(dtype=torch.float32).abs()
+        if int(abs_x.shape[0]) != len(labels):
+            raise RuntimeError(
+                f"activation tokens={int(abs_x.shape[0])} != labels={len(labels)}."
+            )
+        if int(abs_x.shape[1]) != int(self.clip_level.numel()):
+            raise RuntimeError(
+                f"channels={int(abs_x.shape[1])} != clip={int(self.clip_level.numel())}."
+            )
+        level = self.clip_level.to(device=abs_x.device)
+        self.exceed += (abs_x > level).sum(dim=0).to(dtype=torch.int64, device="cpu")
+        self.n += int(abs_x.shape[0])
+        if self.channels is not None:
+            idx = torch.as_tensor(
+                self.channels, dtype=torch.long, device=abs_x.device
+            )
+            self.parts.append(abs_x.index_select(1, idx).cpu())
+
+    def clip_pct(self) -> np.ndarray:
+        if self.n < 1:
+            raise RuntimeError("clip replay saw zero tokens.")
+        frac = self.exceed.to(dtype=torch.float64) / float(self.n)
+        return (frac * 100.0).numpy()
+
+    def columns(self) -> torch.Tensor:
+        if self.channels is None or not self.parts:
+            raise RuntimeError("clip replay has no channel columns.")
+        return torch.cat(self.parts, dim=0)
+
+
+def _rank_by_amax(
+    ch_amax: torch.Tensor, *, top_k: int
 ) -> list[tuple[int, float, float, float]]:
-    """Return ``(channel, amax, median_over_ch, amax/median)`` for top channels."""
-    if activation.ndim != 2:
-        raise ValueError(f"Expected (T,K), got {tuple(activation.shape)}.")
-    abs_x = activation.abs()
-    ch_amax = abs_x.amax(dim=0)
+    """``(channel, amax, median_over_ch, amax/median)`` for the largest channels."""
+    if ch_amax.ndim != 1:
+        raise ValueError(f"Expected (K,), got {tuple(ch_amax.shape)}.")
     median = float(ch_amax.median().item())
     if median <= 0:
         raise RuntimeError("Channel-amax median is non-positive.")
@@ -763,17 +1136,68 @@ def _channel_outliers(
     ]
 
 
+def _smallest_selected_by_amax(
+    ch_amax: torch.Tensor, *, top_k: int
+) -> list[tuple[int, float, float, float]]:
+    """Smallest-amax channels among the MAD-selected outlier channels.
+
+    Selection matches pack ``--*-act-outlier-selective-channels``:
+    ``amax > median + 3*1.4826*MAD``. Ranking uses the same per-channel amax
+    as :func:`_rank_by_amax`.
+    """
+    if ch_amax.ndim != 1:
+        raise ValueError(f"Expected (K,), got {tuple(ch_amax.shape)}.")
+    selected, _center, _mad, _threshold = select_channels_by_robust_amax(ch_amax)
+    idx = torch.nonzero(selected, as_tuple=False).flatten()
+    if idx.numel() < 1:
+        raise RuntimeError("MAD selection marked no outlier channels.")
+    order = torch.argsort(ch_amax[idx], descending=False)
+    take = idx[order[: min(top_k, int(idx.numel()))]]
+    median = float(ch_amax.median().item())
+    if median <= 0:
+        raise RuntimeError("Channel-amax median is non-positive.")
+    return [
+        (
+            int(i),
+            float(ch_amax[i].item()),
+            median,
+            float(ch_amax[i].item()) / median,
+        )
+        for i in take.tolist()
+    ]
+
+
+def _channel_outliers(
+    activation: torch.Tensor,
+    *,
+    top_k: int,
+) -> list[tuple[int, float, float, float]]:
+    """Return ``(channel, amax, median_over_ch, amax/median)`` for top channels."""
+    if activation.ndim != 2:
+        raise ValueError(f"Expected (T,K), got {tuple(activation.shape)}.")
+    return _rank_by_amax(activation.abs().amax(dim=0), top_k=top_k)
+
+
 def _channel_outliers_by_clip(
     clip_pct: np.ndarray,
     activation: torch.Tensor,
     *,
     top_k: int,
 ) -> list[tuple[int, float, float, float]]:
-    """Like ``_channel_outliers`` but ranked by clip% instead of amax."""
-    if activation.ndim != 2:
-        raise ValueError(f"Expected (T,K), got {tuple(activation.shape)}.")
-    abs_x = activation.abs()
-    ch_amax = abs_x.amax(dim=0)
+    """Like ``_channel_outliers`` but ranked by clip% instead of amax.
+
+    ``activation`` may be ``(T,K)`` or a precomputed per-channel amax ``(K,)``.
+    """
+    if activation.ndim == 2:
+        ch_amax = activation.abs().amax(dim=0)
+    elif activation.ndim == 1:
+        ch_amax = activation
+    else:
+        raise ValueError(f"Expected (T,K) or (K,), got {tuple(activation.shape)}.")
+    if ch_amax.numel() != len(clip_pct):
+        raise ValueError(
+            f"clip_pct length {len(clip_pct)} != channels={int(ch_amax.numel())}."
+        )
     median = float(ch_amax.median().item())
     if median <= 0:
         raise RuntimeError("Channel-amax median is non-positive.")
@@ -789,26 +1213,56 @@ def _channel_outliers_by_clip(
     ]
 
 
-def _tip_token_keep(
+def _tip_rest_masks(
     labels: list[str],
     *,
     fit_tokens: str = DEFAULT_FIT_TOKENS,
-) -> torch.Tensor:
-    """Bool mask over tokens used for tip-clip (same scopes as QVLA collector)."""
-    if fit_tokens == "all":
-        return torch.ones(len(labels), dtype=torch.bool)
-    if fit_tokens == "image":
-        tip_types = {"image"}
-    elif fit_tokens == "image_lang_pad":
-        tip_types = {"image", "lang_pad"}
-    else:
+    model_kind: str = "pi05",
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Tip / rest masks matching QVLA ``calibration_outlier_token_keep_mask``.
+
+    pi05 ``image`` returns ``(tip, rest)`` so lang_pad is in neither and does
+    not floor ``a_j``. Groot ``image`` returns a single mask, so rest is the
+    complement (pad floors). ``image_lang_pad`` / ``all`` match both adapters.
+    """
+    n = len(labels)
+    if fit_tokens not in ("all", "image", "image_lang_pad"):
         raise ValueError(
             "fit_tokens must be 'all'|'image'|'image_lang_pad', "
             f"got {fit_tokens!r}."
         )
-    return torch.tensor(
-        [_coarse_type(lab) in tip_types for lab in labels], dtype=torch.bool
+    if model_kind not in MODEL_CHOICES:
+        raise ValueError(f"Unknown model_kind={model_kind!r}.")
+    if fit_tokens == "all":
+        return torch.ones(n, dtype=torch.bool), None
+    types = [_coarse_type(lab) for lab in labels]
+    image = torch.tensor([t == "image" for t in types], dtype=torch.bool)
+    pad = torch.tensor([t == "lang_pad" for t in types], dtype=torch.bool)
+    if fit_tokens == "image_lang_pad":
+        tip = image | pad
+        rest = ~tip
+        return tip, rest
+    tip = image
+    if model_kind == "pi05":
+        rest = ~image & ~pad
+    else:
+        rest = ~image
+    if bool((tip & rest).any().item()):
+        raise RuntimeError("tip and rest masks overlap.")
+    return tip, rest
+
+
+def _tip_token_keep(
+    labels: list[str],
+    *,
+    fit_tokens: str = DEFAULT_FIT_TOKENS,
+    model_kind: str = "pi05",
+) -> torch.Tensor:
+    """Bool mask over tokens used for tip-clip (same scopes as QVLA collector)."""
+    tip, _rest = _tip_rest_masks(
+        labels, fit_tokens=fit_tokens, model_kind=model_kind
     )
+    return tip
 
 
 def _resolve_outlier_rule(
@@ -926,46 +1380,7 @@ def _tip_clip_levels(
     )
 
 
-def _token_outlier_mask(
-    col: torch.Tensor,
-    labels: list[str],
-    *,
-    kappa: float,
-    bulk_percentile: float | None,
-    std_k: float,
-    fit_tokens: str = DEFAULT_FIT_TOKENS,
-) -> tuple[torch.Tensor, float, float, str]:
-    """Mask ``|x| > a_j`` with tip-clip + rest-floor.
-
-    Returns ``(mask, clip_level, rest_max, tip_detail)``.
-    """
-    if int(col.numel()) != len(labels):
-        raise ValueError(
-            f"col length {int(col.numel())} != labels={len(labels)}."
-        )
-    v = col.abs().to(torch.float64)
-    if v.numel() < 1:
-        raise ValueError("token column is empty.")
-    tip_keep = _tip_token_keep(labels, fit_tokens=fit_tokens)
-    tip = v[tip_keep]
-    if tip.numel() < 1:
-        raise RuntimeError(
-            f"fit_tokens={fit_tokens!r} selected zero tip tokens."
-        )
-    tip_clip_t, tip_detail = _tip_clip_levels(
-        tip.unsqueeze(1),
-        kappa=kappa,
-        bulk_percentile=bulk_percentile,
-        std_k=std_k,
-    )
-    tip_clip = float(tip_clip_t[0].item())
-    rest = v[~tip_keep]
-    rest_max = float(rest.max().item()) if rest.numel() else 0.0
-    clip_level = max(tip_clip, rest_max) if rest.numel() else tip_clip
-    return v > clip_level, clip_level, rest_max, tip_detail
-
-
-def _channel_outlier_clip_pct(
+def _fit_clip_levels(
     activation: torch.Tensor,
     labels: list[str],
     *,
@@ -973,35 +1388,66 @@ def _channel_outlier_clip_pct(
     bulk_percentile: float | None,
     std_k: float,
     fit_tokens: str = DEFAULT_FIT_TOKENS,
-) -> np.ndarray:
-    """Per-channel outlier fraction (%) under tip-clip + rest-floor."""
+    model_kind: str = "pi05",
+) -> tuple[torch.Tensor, torch.Tensor, str]:
+    """Fit per-channel ``a_j`` with QVLA tip-clip + rest floor (pad ignored).
+
+    Returns ``(clip_level, rest_max, tip_detail)``.
+    """
     if activation.ndim != 2:
         raise ValueError(f"Expected (T,K), got {tuple(activation.shape)}.")
     if int(activation.shape[0]) != len(labels):
         raise ValueError(
             f"activation tokens={activation.shape[0]} != labels={len(labels)}."
         )
-    abs_x = activation.abs().to(torch.float64)
+    abs_x = activation.abs().to(torch.float32)
     if abs_x.shape[0] < 1:
         raise ValueError("activation has zero tokens.")
-    tip_keep = _tip_token_keep(labels, fit_tokens=fit_tokens)
+    tip_keep, rest_keep = _tip_rest_masks(
+        labels, fit_tokens=fit_tokens, model_kind=model_kind
+    )
     tip = abs_x[tip_keep]
     if tip.shape[0] < 1:
         raise RuntimeError(
             f"fit_tokens={fit_tokens!r} selected zero tip tokens."
         )
-    tip_clip, _ = _tip_clip_levels(
+    tip_clip, tip_detail = _tip_clip_levels(
         tip,
         kappa=kappa,
         bulk_percentile=bulk_percentile,
         std_k=std_k,
     )
-    tip_clip = tip_clip.to(dtype=abs_x.dtype)
-    rest = abs_x[~tip_keep]
-    if rest.shape[0] > 0:
-        clip_level = torch.maximum(tip_clip, rest.amax(dim=0))
-    else:
-        clip_level = tip_clip
+    rest_max = torch.zeros(abs_x.shape[1], dtype=torch.float32)
+    if rest_keep is not None and bool(rest_keep.any().item()):
+        rest_max = abs_x[rest_keep].amax(dim=0)
+        return torch.maximum(tip_clip, rest_max), rest_max, tip_detail
+    return tip_clip, rest_max, tip_detail
+
+
+def _token_outlier_mask(
+    col: torch.Tensor,
+    clip_level: float,
+) -> torch.Tensor:
+    """Mask ``|x| > a_j`` for one channel, including ignored tokens (pad)."""
+    v = col.abs().to(torch.float32)
+    if v.numel() < 1:
+        raise ValueError("token column is empty.")
+    return v > float(clip_level)
+
+
+def _channel_outlier_clip_pct(
+    activation: torch.Tensor,
+    clip_level: torch.Tensor,
+) -> np.ndarray:
+    """Per-channel outlier fraction (%) under fitted ``a_j``."""
+    if activation.ndim != 2:
+        raise ValueError(f"Expected (T,K), got {tuple(activation.shape)}.")
+    if clip_level.ndim != 1 or int(clip_level.numel()) != int(activation.shape[1]):
+        raise ValueError(
+            f"clip_level shape {tuple(clip_level.shape)} != "
+            f"channels={int(activation.shape[1])}."
+        )
+    abs_x = activation.abs().to(torch.float32)
     frac = (abs_x > clip_level.unsqueeze(0)).to(torch.float64).mean(dim=0)
     return (frac * 100.0).cpu().numpy()
 
@@ -1067,21 +1513,15 @@ def _print_channel_report(
     ratio: float,
     labels: list[str],
     col: torch.Tensor,
-    kappa: float,
-    bulk_percentile: float | None,
-    std_k: float,
+    clip_level: float,
+    rest_max: float,
+    tip_detail: str,
     metas: list[SampleMeta],
     max_list: int,
     fit_tokens: str = DEFAULT_FIT_TOKENS,
 ) -> torch.Tensor:
-    mask, thr, rest_max, tip_detail = _token_outlier_mask(
-        col,
-        labels,
-        kappa=kappa,
-        bulk_percentile=bulk_percentile,
-        std_k=std_k,
-        fit_tokens=fit_tokens,
-    )
+    mask = _token_outlier_mask(col, clip_level)
+    thr = float(clip_level)
     n_out = int(mask.sum().item())
     n_tok = int(col.numel())
     abs_col = col.abs()
@@ -1467,6 +1907,43 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--calibration-data", required=True)
     p.add_argument("--num-samples", type=int, default=8)
+    p.add_argument(
+        "--plot-calibration-data",
+        default=None,
+        help=(
+            "Calibration npz whose leading samples are drawn in "
+            "image_outliers.png. Clip thresholds still use --calibration-data "
+            "and --num-samples. Those plot samples must occur in the fit set."
+        ),
+    )
+    p.add_argument(
+        "--plot-top-clip-samples",
+        type=int,
+        default=0,
+        help=(
+            "Draw image_outliers.png for this many fit samples with the most "
+            "clipped image tokens (summed over layers). 0 keeps the previous "
+            "plot-sample rule. Mutually exclusive with --plot-calibration-data."
+        ),
+    )
+    p.add_argument(
+        "--plot-smallest-selected",
+        action="store_true",
+        help=(
+            "Also write image/token plots for the MAD-selected outlier channels "
+            "with the smallest amax, under selected_amax_smallest/. The amax "
+            "largest channels go under amax_largest/."
+        ),
+    )
+    p.add_argument(
+        "--plot-num-samples",
+        type=int,
+        default=8,
+        help=(
+            "How many leading samples of --plot-calibration-data to draw. "
+            "Ignored when --plot-calibration-data is omitted (every fit sample is drawn)."
+        ),
+    )
     p.add_argument("--device", default="cuda")
     p.add_argument("--params-dtype", default="bfloat16")
     p.add_argument(
@@ -1586,11 +2063,114 @@ def _adapter_kwargs(args: argparse.Namespace) -> dict:
     return kwargs
 
 
+def _print_sample_banner(metas: list[SampleMeta], labels: list[str]) -> None:
+    type_counts: dict[str, int] = {}
+    for lab in labels:
+        type_counts[_coarse_type(lab)] = type_counts.get(_coarse_type(lab), 0) + 1
+    print(
+        f"samples={len(metas)}  n_img={metas[0].n_img}  "
+        f"num_images={metas[0].num_images}  "
+        f"patches/image={_patches_per_image(metas[0])}"
+    )
+    print("token type counts:", dict(sorted(type_counts.items())))
+
+
+def _write_layer_reports(
+    *,
+    layer_name: str,
+    layer_dir: Path,
+    labels: list[str],
+    metas: list[SampleMeta],
+    fit_tokens: str,
+    rule_label: str,
+    top_channels: int,
+    top_by: str,
+    max_list: int,
+    clip_level: torch.Tensor,
+    rest_max: torch.Tensor,
+    tip_detail: str,
+    clip_pct: np.ndarray,
+    ch_amax: torch.Tensor,
+    column_of,
+    channels: list[tuple[int, float, float, float]] | None = None,
+    image_sample_order: list[int] | None = None,
+) -> None:
+    """Plot clip% and the top channels. ``column_of(ch)`` is that channel's |x|."""
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    _plot_clip_pct_by_channel(
+        clip_pct,
+        output_path=layer_dir / "clip_pct_by_channel.png",
+        title=(
+            f"{layer_name}  outlier clip % by channel  "
+            f"(tip={fit_tokens}, {rule_label})"
+        ),
+    )
+    if channels is None:
+        if top_by == "clip":
+            channels = _channel_outliers_by_clip(
+                clip_pct, ch_amax, top_k=top_channels
+            )
+        else:
+            channels = _rank_by_amax(ch_amax, top_k=top_channels)
+    for ch, ch_max, ch_med, ratio in channels:
+        col = column_of(ch)
+        thr = float(clip_level[ch].item())
+        mask = _print_channel_report(
+            channel=ch,
+            ch_amax=ch_max,
+            ch_med=ch_med,
+            ratio=ratio,
+            labels=labels,
+            col=col,
+            clip_level=thr,
+            rest_max=float(rest_max[ch].item()),
+            tip_detail=tip_detail,
+            metas=metas,
+            max_list=max_list,
+            fit_tokens=fit_tokens,
+        )
+        ch_dir = layer_dir / str(ch)
+        ch_dir.mkdir(parents=True, exist_ok=True)
+        title = (
+            f"{layer_name}  ch={ch}  "
+            f"|amax|={ch_max:.3g} ({ratio:.1f}×med)  "
+            f"token_out={int(mask.sum())}/{mask.numel()}"
+        )
+        _plot_channel(
+            col=col,
+            labels=labels,
+            mask=mask,
+            channel=ch,
+            thr=float(thr),
+            output_path=ch_dir / "by_token.png",
+            title=title,
+        )
+        plot_col, plot_mask, plot_metas = _take_plot_tokens(
+            col, mask, metas, sample_order=image_sample_order
+        )
+        _plot_image_outlier_patches(
+            col=plot_col,
+            mask=plot_mask,
+            metas=plot_metas,
+            channel=ch,
+            output_path=ch_dir / "image_outliers.png",
+            title=title + "  |  image patch boxes (yellow→red = larger |x|)",
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     _setup_logging(args.verbose)
     if args.num_samples < 1:
         raise SystemExit("--num-samples must be >= 1.")
+    if args.plot_top_clip_samples < 0:
+        raise SystemExit("--plot-top-clip-samples must be >= 0.")
+    if args.plot_calibration_data is not None and args.plot_top_clip_samples > 0:
+        raise SystemExit(
+            "--plot-calibration-data and --plot-top-clip-samples are mutually exclusive."
+        )
+    if args.plot_smallest_selected and args.outlier_std_k <= 0:
+        raise SystemExit("--plot-smallest-selected requires --outlier-std-k > 0.")
     if args.layer_regex is None:
         args.layer_regex = DEFAULT_LAYER_REGEX[args.model]
     kappa, bulk_p, std_k = _resolve_outlier_rule(
@@ -1603,7 +2183,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"model={args.model}  outlier rule: tip={args.fit_tokens}, "
-        f"{rule_label}, floor=max(rest)"
+        f"{rule_label}"
     )
 
     adapter = get_adapter(args.model, **_adapter_kwargs(args))
@@ -1617,23 +2197,36 @@ def main(argv: list[str] | None = None) -> int:
     for name, scope, _ in hits:
         print(f"  {name}  (scope={scope})")
 
+    plot_keys = (
+        None
+        if args.plot_calibration_data is None
+        else _plot_sample_keys(args.plot_calibration_data, args.plot_num_samples)
+    )
+    layers = [(name, mod) for name, _, mod in hits]
+    if std_k > 0.0:
+        return _analyze_std_k_streaming(
+            adapter,
+            model,
+            hits,
+            layers,
+            args,
+            std_k=std_k,
+            rule_label=rule_label,
+            disambiguate=disambiguate,
+            plot_keys=plot_keys,
+        )
+
     activations, metas = _collect_layers(
         adapter,
         model,
-        [(name, mod) for name, _, mod in hits],
+        layers,
         num_samples=args.num_samples,
         model_kind=args.model,
+        plot_keys=plot_keys,
     )
+    _check_plot_samples(metas, plot_keys)
     labels = _all_labels(metas)
-    type_counts: dict[str, int] = {}
-    for lab in labels:
-        type_counts[_coarse_type(lab)] = type_counts.get(_coarse_type(lab), 0) + 1
-    print(
-        f"samples={len(metas)}  n_img={metas[0].n_img}  "
-        f"num_images={metas[0].num_images}  "
-        f"patches/image={_patches_per_image(metas[0])}"
-    )
-    print("token type counts:", dict(sorted(type_counts.items())))
+    _print_sample_banner(metas, labels)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for layer_name, _scope, _mod in hits:
@@ -1644,82 +2237,260 @@ def main(argv: list[str] | None = None) -> int:
                 f"activation tokens={activation.shape[0]}."
             )
         print(f"\nlayer={layer_name}  activation shape={tuple(activation.shape)}")
-
-        layer_dir = _layer_out_dir(
-            args.output_dir, layer_name, disambiguate=disambiguate
-        )
-        layer_dir.mkdir(parents=True, exist_ok=True)
-
-        clip_pct = _channel_outlier_clip_pct(
+        clip_level, rest_max, tip_detail = _fit_clip_levels(
             activation,
             labels,
             kappa=kappa,
             bulk_percentile=bulk_p,
             std_k=std_k,
             fit_tokens=args.fit_tokens,
+            model_kind=args.model,
         )
-        _plot_clip_pct_by_channel(
-            clip_pct,
-            output_path=layer_dir / "clip_pct_by_channel.png",
-            title=(
-                f"{layer_name}  outlier clip % by channel  "
-                f"(tip={args.fit_tokens}, {rule_label}, floor=max(rest))"
+        clip_pct = _channel_outlier_clip_pct(activation, clip_level)
+        ch_amax = activation.abs().amax(dim=0)
+
+        def column_of(ch: int, _activation=activation) -> torch.Tensor:
+            return _activation[:, ch]
+
+        _write_layer_reports(
+            layer_name=layer_name,
+            layer_dir=_layer_out_dir(
+                args.output_dir, layer_name, disambiguate=disambiguate
             ),
+            labels=labels,
+            metas=metas,
+            fit_tokens=args.fit_tokens,
+            rule_label=rule_label,
+            top_channels=args.top_channels,
+            top_by=args.top_by,
+            max_list=args.max_list,
+            clip_level=clip_level,
+            rest_max=rest_max,
+            tip_detail=tip_detail,
+            clip_pct=clip_pct,
+            ch_amax=ch_amax,
+            column_of=column_of,
+        )
+    return 0
+
+
+def _analyze_std_k_streaming(
+    adapter,
+    model,
+    hits,
+    layers: list[tuple[str, torch.nn.Module]],
+    args,
+    *,
+    std_k: float,
+    rule_label: str,
+    disambiguate: bool,
+    plot_keys: set[bytes] | None = None,
+) -> int:
+    """Fit mean+k·std without storing activations, then replay plotted columns."""
+    streams = {name: _StdKStream() for name, _ in layers}
+
+    def on_fit(name: str, flat: torch.Tensor, labels: list[str]) -> None:
+        streams[name].update(
+            flat, labels, fit_tokens=args.fit_tokens, model_kind=args.model
         )
 
-        if args.top_by == "clip":
-            channels = _channel_outliers_by_clip(
-                clip_pct, activation, top_k=args.top_channels
+    print("std-k pass 1: streaming tip mean+std (activations are not stored)")
+    _, metas = _collect_layers(
+        adapter,
+        model,
+        layers,
+        num_samples=args.num_samples,
+        model_kind=args.model,
+        on_act=on_fit,
+        plot_keys=plot_keys,
+    )
+    _check_plot_samples(metas, plot_keys)
+    labels = _all_labels(metas)
+    _print_sample_banner(metas, labels)
+
+    fitted: dict[str, tuple[torch.Tensor, torch.Tensor, str]] = {}
+    for name, _scope, _mod in hits:
+        stream = streams[name]
+        if stream.token_amax is None or stream.token_n != len(labels):
+            raise RuntimeError(
+                f"{name}: streamed tokens={stream.token_n} != labels={len(labels)}."
             )
-        else:
-            channels = _channel_outliers(activation, top_k=args.top_channels)
-        for ch, ch_amax, ch_med, ratio in channels:
-            col = activation[:, ch]
-            mask = _print_channel_report(
-                channel=ch,
-                ch_amax=ch_amax,
-                ch_med=ch_med,
-                ratio=ratio,
+        fitted[name] = stream.fit(std_k)
+        k = int(stream.token_amax.numel())
+        print(f"\nlayer={name}  activation shape=({stream.token_n}, {k})")
+
+    def _replay(
+        channels_for: dict[str, list[int] | None],
+        *,
+        image_clip_counts: list[int] | None = None,
+    ) -> dict[str, _ClipReplay]:
+        replays = {
+            name: _ClipReplay(fitted[name][0], channels_for[name])
+            for name, _, _ in hits
+        }
+        cursor = {"sample": 0, "layers": 0}
+        n_layers = len(layers)
+
+        def on_replay(name: str, flat: torch.Tensor, labs: list[str]) -> None:
+            replays[name].update(
+                flat, labs, fit_tokens=args.fit_tokens, model_kind=args.model
+            )
+            if image_clip_counts is not None:
+                abs_x = flat.detach().to(dtype=torch.float32).abs()
+                level = fitted[name][0].to(device=abs_x.device)
+                image = torch.tensor(
+                    [_coarse_type(lab) == "image" for lab in labs],
+                    dtype=torch.bool,
+                    device=abs_x.device,
+                )
+                if int(abs_x.shape[0]) != int(image.numel()):
+                    raise RuntimeError(
+                        f"{name}: tokens={int(abs_x.shape[0])} != labels={int(image.numel())}."
+                    )
+                hit = (abs_x > level).any(dim=1) & image
+                image_clip_counts[cursor["sample"]] += int(hit.sum().item())
+            cursor["layers"] += 1
+            if cursor["layers"] == n_layers:
+                cursor["layers"] = 0
+                cursor["sample"] += 1
+
+        _collect_layers(
+            adapter,
+            model,
+            layers,
+            num_samples=args.num_samples,
+            model_kind=args.model,
+            on_act=on_replay,
+            store_images=False,
+        )
+        if cursor["sample"] != args.num_samples or cursor["layers"] != 0:
+            raise RuntimeError(
+                "Replay sample cursor ended at "
+                f"sample={cursor['sample']} layers={cursor['layers']}."
+            )
+        return replays
+
+    image_clip_counts = (
+        [0] * args.num_samples if args.plot_top_clip_samples > 0 else None
+    )
+    if args.top_by == "amax":
+        largest = {
+            name: _rank_by_amax(streams[name].token_amax, top_k=args.top_channels)
+            for name, _, _ in hits
+        }
+        smallest = None
+        if args.plot_smallest_selected:
+            smallest = {
+                name: _smallest_selected_by_amax(
+                    streams[name].token_amax, top_k=args.top_channels
+                )
+                for name, _, _ in hits
+            }
+        chosen_idx = {
+            name: list(
+                dict.fromkeys(
+                    [ch for ch, _, _, _ in largest[name]]
+                    + (
+                        [ch for ch, _, _, _ in smallest[name]]
+                        if smallest is not None
+                        else []
+                    )
+                )
+            )
+            for name, _, _ in hits
+        }
+        print("std-k pass 2: clip counts + plotted channels")
+        replays = _replay(chosen_idx, image_clip_counts=image_clip_counts)
+        clip_pcts = {name: replays[name].clip_pct() for name, _, _ in hits}
+        views: list[tuple[str, dict]] = [("amax_largest", largest)]
+        if smallest is not None:
+            views.append(("selected_amax_smallest", smallest))
+        elif not args.plot_smallest_selected:
+            views = [("", largest)]
+    else:
+        if args.plot_smallest_selected:
+            raise SystemExit(
+                "--plot-smallest-selected only supports --top-by amax."
+            )
+        print("std-k pass 2: clip counts")
+        count_only = _replay(
+            {name: None for name, _, _ in hits},
+            image_clip_counts=image_clip_counts,
+        )
+        clip_pcts = {name: count_only[name].clip_pct() for name, _, _ in hits}
+        largest = {
+            name: _channel_outliers_by_clip(
+                clip_pcts[name],
+                streams[name].token_amax,
+                top_k=args.top_channels,
+            )
+            for name, _, _ in hits
+        }
+        chosen_idx = {
+            name: [ch for ch, _, _, _ in largest[name]] for name, _, _ in hits
+        }
+        print("std-k pass 3: plotted channels")
+        replays = _replay(chosen_idx)
+        views = [("", largest)]
+
+    image_sample_order = None
+    if image_clip_counts is not None:
+        ranked = sorted(
+            range(args.num_samples),
+            key=lambda i: (-image_clip_counts[i], i),
+        )
+        n_plot = min(args.plot_top_clip_samples, args.num_samples)
+        image_sample_order = ranked[:n_plot]
+        print(
+            "image_outliers.png samples, ranked by clipped image tokens "
+            "(a token counts once per layer if any channel exceeds a_j):"
+        )
+        for sample_index in image_sample_order:
+            prompt = metas[sample_index].prompt.replace("\n", " ")
+            print(
+                f"  sample {sample_index:3d}  image_clips={image_clip_counts[sample_index]:6d}  "
+                f"{prompt[:80]!r}"
+            )
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for view_name, view_channels in views:
+        if view_name:
+            print(f"\nwriting {view_name}")
+        for name, _scope, _mod in hits:
+            clip_level, rest_max, tip_detail = fitted[name]
+            cols = replays[name].columns()
+            if int(cols.shape[0]) != len(labels):
+                raise RuntimeError(
+                    f"{name}: replay tokens={int(cols.shape[0])} != labels={len(labels)}."
+                )
+            index = {ch: i for i, ch in enumerate(chosen_idx[name])}
+
+            def column_of(ch: int, _cols=cols, _index=index) -> torch.Tensor:
+                return _cols[:, _index[ch]]
+
+            layer_root = (
+                args.output_dir / view_name if view_name else args.output_dir
+            )
+            _write_layer_reports(
+                layer_name=name,
+                layer_dir=_layer_out_dir(
+                    layer_root, name, disambiguate=disambiguate
+                ),
                 labels=labels,
-                col=col,
-                kappa=kappa,
-                bulk_percentile=bulk_p,
-                std_k=std_k,
                 metas=metas,
+                fit_tokens=args.fit_tokens,
+                rule_label=rule_label,
+                top_channels=args.top_channels,
+                top_by=args.top_by,
                 max_list=args.max_list,
-                fit_tokens=args.fit_tokens,
-            )
-            _, thr, _, _ = _token_outlier_mask(
-                col,
-                labels,
-                kappa=kappa,
-                bulk_percentile=bulk_p,
-                std_k=std_k,
-                fit_tokens=args.fit_tokens,
-            )
-            ch_dir = layer_dir / str(ch)
-            ch_dir.mkdir(parents=True, exist_ok=True)
-            title = (
-                f"{layer_name}  ch={ch}  "
-                f"|amax|={ch_amax:.3g} ({ratio:.1f}×med)  "
-                f"token_out={int(mask.sum())}/{mask.numel()}"
-            )
-            _plot_channel(
-                col=col,
-                labels=labels,
-                mask=mask,
-                channel=ch,
-                thr=float(thr),
-                output_path=ch_dir / "by_token.png",
-                title=title,
-            )
-            _plot_image_outlier_patches(
-                col=col,
-                mask=mask,
-                metas=metas,
-                channel=ch,
-                output_path=ch_dir / "image_outliers.png",
-                title=title + "  |  image patch boxes (yellow→red = larger |x|)",
+                clip_level=clip_level,
+                rest_max=rest_max,
+                tip_detail=tip_detail,
+                clip_pct=clip_pcts[name],
+                ch_amax=streams[name].token_amax,
+                column_of=column_of,
+                channels=view_channels[name],
+                image_sample_order=image_sample_order,
             )
     return 0
 

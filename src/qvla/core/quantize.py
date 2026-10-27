@@ -369,6 +369,185 @@ def nvfp4_quantize_activation(
     return dequant.reshape(orig_shape)
 
 
+def nvfp4_static_act_scales_from_channel_amax(
+    channel_amax: torch.Tensor,
+    *,
+    group_size: int = NVFP4_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Bake offline NVFP4 activation scales shared across all tokens.
+
+    ``channel_amax`` is shape ``(K,)`` (max over calibration tokens). Each
+    group of ``group_size`` channels shares one scale for every token.
+    Returns effective ``s_global * s_block`` of shape ``(K/group_size,)``.
+    """
+    _validate_nvfp4_group_size(group_size)
+    if channel_amax.ndim != 1:
+        raise ValueError(
+            "nvfp4 static act scales expect 1D channel_amax, got shape "
+            f"{tuple(channel_amax.shape)}."
+        )
+    k = int(channel_amax.numel())
+    if k % group_size != 0:
+        raise ValueError(
+            f"channel_amax length {k} must be divisible by group_size={group_size}."
+        )
+    block_amax = (
+        channel_amax.to(torch.float32).reshape(-1, group_size).amax(dim=1).clamp_min(1e-12)
+    )
+    s_global = (block_amax.amax() / (FP8_E4M3_MAX * FP4_E2M1_MAX)).reshape(())
+    s_block = _cast_fp8_e4m3((block_amax / FP4_E2M1_MAX) / s_global).clamp_min(1e-12)
+    return (s_global * s_block).to(torch.float32).contiguous()
+
+
+def nvfp4_quantize_activation_static(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    group_size: int = NVFP4_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Apply baked per-block NVFP4 scales (one scale per 16 channels, all tokens).
+
+    ``scale`` has shape ``(K/group_size,)``. Unlike
+    :func:`nvfp4_quantize_activation`, scales are not recomputed from ``x``.
+    """
+    _validate_nvfp4_group_size(group_size)
+    if x.shape[-1] % group_size != 0:
+        raise ValueError(
+            f"NVFP4 activations require last dim divisible by "
+            f"group_size={group_size}, got {x.shape[-1]}."
+        )
+    num_blocks = x.shape[-1] // group_size
+    if scale.ndim != 1 or int(scale.numel()) != num_blocks:
+        raise ValueError(
+            "nvfp4 static act scale must have shape "
+            f"({num_blocks},), got {tuple(scale.shape)}."
+        )
+    x32 = x.to(torch.float32)
+    orig_shape = x32.shape
+    blocks = x32.reshape(*orig_shape[:-1], num_blocks, group_size)
+    scale_view = scale.to(device=x32.device, dtype=torch.float32).view(
+        *([1] * (blocks.ndim - 2)), num_blocks, 1
+    )
+    scaled = blocks / scale_view
+    _, q_vals = _fp4_e2m1_quantize(scaled)
+    return (q_vals * scale_view).reshape(orig_shape)
+
+
+# --------------------------------------------------------------------------- #
+# MXFP4 — OCP Microscaling (E2M1 elements + UE8M0 scale, block size 32).      #
+#                                                                             #
+#   x ≈ x_e2m1 * s_block                                                      #
+#   s_block = 2^(floor(log2(block_amax)) - emax_e2m1)   # emax_e2m1 = 2       #
+#   then round-trip through float8_e8m0fnu                                    #
+# --------------------------------------------------------------------------- #
+
+MXFP4_BLOCK_SIZE = 32
+MXFP4_E2M1_EMAX = 2.0  # unbiased max exponent of E2M1
+
+
+def _validate_mxfp4_group_size(group_size: int) -> None:
+    if group_size != MXFP4_BLOCK_SIZE:
+        raise ValueError(
+            f"MXFP4 requires group_size={MXFP4_BLOCK_SIZE}, got {group_size}."
+        )
+
+
+def _cast_fp8_e8m0(x: torch.Tensor) -> torch.Tensor:
+    """Round-trip through UE8M0 (OCP MX block scale dtype)."""
+    return x.to(torch.float8_e8m0fnu).to(torch.float32)
+
+
+def _mxfp4_scale_from_amax(amax: torch.Tensor) -> torch.Tensor:
+    """OCP MXFP4 shared scale ``2^(floor(log2(amax)) - 2)`` via UE8M0.
+
+    Uses float32 exponent bit tricks instead of ``log2``/``exp2``. Temporary
+    workaround for ``torch.exp2`` hitting ``CUDA driver error: invalid
+    argument`` on a wedged GPU; also stays CUDA-graph safe (no CPU copies).
+    Remove once the device/driver state is healthy again.
+    """
+    # clamp_min(tiny) keeps values in the normal range, so floor(log2(x)) is
+    # exactly the unbiased IEEE754 exponent field.
+    amax32 = amax.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny)
+    bits = amax32.contiguous().view(torch.int32)
+    floor_log2 = ((bits >> 23) & 0xFF) - 127
+    # scale = 2^(floor_log2 - EMAX) with mantissa 0
+    biased = (floor_log2 - int(MXFP4_E2M1_EMAX) + 127).clamp(1, 254)
+    scale = (biased.to(torch.int32) << 23).view(torch.float32)
+    return _cast_fp8_e8m0(scale).clamp_min(torch.finfo(torch.float32).tiny)
+
+
+def mxfp4_quantize(
+    w: torch.Tensor, *, group_size: int = MXFP4_BLOCK_SIZE
+) -> QuantizedWeight:
+    """OCP MXFP4 RTN: E2M1 codes + per-block UE8M0 scale (block size 32)."""
+    _validate_mxfp4_group_size(group_size)
+    w_fp32 = w.detach().to(torch.float32)
+    N, K = w_fp32.shape
+    if K % group_size != 0:
+        raise ValueError(
+            f"MXFP4 requires K divisible by group_size={group_size}, got K={K}."
+        )
+    blocks = w_fp32.reshape(N, K // group_size, group_size)
+    s_block = _mxfp4_scale_from_amax(blocks.abs().amax(dim=2))
+    scaled = (blocks / s_block.unsqueeze(2)).reshape(N, K)
+    codes, _ = _fp4_e2m1_quantize(scaled)
+    return QuantizedWeight(
+        qweight=codes,
+        weight_scale=s_block.contiguous(),
+        group_size=group_size,
+        weight_bits=4,
+        weight_format="mxfp",
+    )
+
+
+def mxfp4_dequantize(
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    group_size: int = MXFP4_BLOCK_SIZE,
+) -> torch.Tensor:
+    """``x = e2m1(codes) * s_block`` with ``scale`` shape ``(N, K/group_size)``."""
+    _validate_mxfp4_group_size(group_size)
+    N, K = codes.shape
+    if K % group_size != 0 or scale.shape != (N, K // group_size):
+        raise ValueError(
+            "MXFP4 scale shape mismatch: expected "
+            f"{(N, K // group_size)} for codes shape {(N, K)}, "
+            f"got {tuple(scale.shape)}."
+        )
+    vals = _fp4_e2m1_dequantize(codes, device=codes.device)
+    return (
+        vals.reshape(N, K // group_size, group_size) * scale.unsqueeze(2)
+    ).reshape(N, K)
+
+
+def mxfp4_quantize_activation(
+    x: torch.Tensor,
+    *,
+    group_size: int = MXFP4_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Online OCP MXFP4 for activations (software emulation).
+
+    Each token row uses independent per-32-element UE8M0 block scales along
+    the last dimension (no per-sample global scale, unlike NVFP4).
+    """
+    _validate_mxfp4_group_size(group_size)
+    if x.shape[-1] % group_size != 0:
+        raise ValueError(
+            f"MXFP4 activations require last dim divisible by "
+            f"group_size={group_size}, got {x.shape[-1]}."
+        )
+    x32 = x.to(torch.float32)
+    orig_shape = x32.shape
+    D = orig_shape[-1]
+    flat = x32.reshape(-1, D)
+    num_blocks = D // group_size
+    blocks = flat.reshape(flat.shape[0], num_blocks, group_size)
+    s_block = _mxfp4_scale_from_amax(blocks.abs().amax(dim=2))
+    scaled = blocks / s_block.unsqueeze(2)
+    _, q_vals = _fp4_e2m1_quantize(scaled)
+    return (q_vals * s_block.unsqueeze(2)).reshape(orig_shape)
+
+
 # --------------------------------------------------------------------------- #
 # QuantizedWeight + format-aware scale / round helpers.                        #
 # --------------------------------------------------------------------------- #
@@ -385,6 +564,7 @@ class QuantizedWeight:
     # "int" = signed symmetric integer grid
     # "fp"  = E2M1 + single-level per-group scale
     # "nvfp" = official NVFP4 (E2M1 + s_block FP8 + s_global FP32)
+    # "mxfp" = OCP MXFP4 (E2M1 + UE8M0 per-block scale, block 32)
     weight_format: str = "int"
     residual: torch.Tensor | None = None  # (N, K) or None
     fp_weight: torch.Tensor | None = None  # (N, K) float32
@@ -493,14 +673,15 @@ def _int_fp_dequantize(
         vals = _fp4_e2m1_dequantize(codes, device=codes.device)
     elif weight_format == "int":
         vals = codes.to(torch.float32)
-    elif weight_format == "nvfp":
+    elif weight_format in ("nvfp", "mxfp"):
         raise ValueError(
-            "_int_fp_dequantize does not apply to weight_format='nvfp'; "
-            "use nvfp4_dequantize instead."
+            f"_int_fp_dequantize does not apply to weight_format={weight_format!r}; "
+            "use nvfp4_dequantize / mxfp4_dequantize instead."
         )
     else:
         raise ValueError(
-            f"weight_format must be 'int', 'fp', or 'nvfp', got {weight_format!r}."
+            f"weight_format must be 'int', 'fp', 'nvfp', or 'mxfp', "
+            f"got {weight_format!r}."
         )
 
     if scale.ndim == 1:
@@ -525,6 +706,8 @@ def rtn_quantize(
     """Plain round-to-nearest. The fastest baseline."""
     if weight_format == "nvfp":
         return nvfp4_quantize(w, group_size=group_size)
+    if weight_format == "mxfp":
+        return mxfp4_quantize(w, group_size=group_size)
     w_fp32 = w.detach().to(torch.float32)
     scale = _int_fp_compute_scale(
         w_fp32, group_size, weight_bits=weight_bits, weight_format=weight_format,
@@ -582,6 +765,16 @@ def rtn_residual_quantize(
             weight_format="nvfp",
             residual=residual.to(torch.float16) if residual is not None else None,
             weight_scale_2=qw.weight_scale_2,
+        )
+    if weight_format == "mxfp":
+        qw = mxfp4_quantize(w_quantizable, group_size=group_size)
+        return QuantizedWeight(
+            qweight=qw.qweight,
+            weight_scale=qw.weight_scale,
+            group_size=qw.group_size,
+            weight_bits=4,
+            weight_format="mxfp",
+            residual=residual.to(torch.float16) if residual is not None else None,
         )
 
     scale = _int_fp_compute_scale(
@@ -656,11 +849,11 @@ def _quantize_col(
     """Quantize a single column ``(N,)`` and return ``(codes_int8, dequant_fp32)``.
 
     ``s`` is the per-row scale already applied to this column:
-    - ``int`` / ``fp``: the single-level group scale
+    - ``int`` / ``fp`` / ``mxfp``: the single-level group scale
     - ``nvfp``: the effective scale ``s_global * s_block``
     """
     scaled = w_col / s
-    if weight_format in ("fp", "nvfp"):
+    if weight_format in ("fp", "nvfp", "mxfp"):
         codes, q_vals = _fp4_e2m1_quantize(scaled)
         return codes, q_vals * s
     if weight_format == "int":
@@ -668,7 +861,8 @@ def _quantize_col(
         q = torch.round(scaled).clamp_(qmin, qmax)
         return q.to(torch.int8), q * s
     raise ValueError(
-        f"weight_format must be 'int', 'fp', or 'nvfp', got {weight_format!r}."
+        f"weight_format must be 'int', 'fp', 'nvfp', or 'mxfp', "
+        f"got {weight_format!r}."
     )
 
 
@@ -684,9 +878,10 @@ def gptq_quantize(
 ) -> QuantizedWeight:
     """GPTQ from Frantar et al. 2022.
 
-    Supports ``int``, plain ``fp`` (E2M1 + per-group scale), and official
-    ``nvfp`` (E2M1 + FP8 block scale + FP32 global scale). The error-
-    compensation loop is grid-agnostic.
+    Supports ``int``, plain ``fp`` (E2M1 + per-group scale), official
+    ``nvfp`` (E2M1 + FP8 block scale + FP32 global scale), and ``mxfp``
+    (E2M1 + UE8M0 per-block scale). The error-compensation loop is
+    grid-agnostic.
     """
     if w.ndim != 2:
         raise ValueError(f"gptq_quantize expects (N, K), got {tuple(w.shape)}.")
@@ -698,13 +893,17 @@ def gptq_quantize(
     device = w.device
     N, K = w.shape
     use_nvfp = weight_format == "nvfp"
+    use_mxfp = weight_format == "mxfp"
     if use_nvfp:
         _validate_nvfp4_group_size(group_size)
+    elif use_mxfp:
+        _validate_mxfp4_group_size(group_size)
     elif weight_format in ("int", "fp"):
         gmax = _int_fp_grid_max(weight_format, weight_bits)
     else:
         raise ValueError(
-            f"weight_format must be 'int', 'fp', or 'nvfp', got {weight_format!r}."
+            f"weight_format must be 'int', 'fp', 'nvfp', or 'mxfp', "
+            f"got {weight_format!r}."
         )
 
     W = w.to(torch.float32).clone()
@@ -757,6 +956,9 @@ def gptq_quantize(
                     block_amax = grp_view.abs().amax(dim=1).clamp_min(1e-12)
                     raw = (block_amax / FP4_E2M1_MAX) / s_global
                     s_block[:, grp] = _cast_fp8_e4m3(raw).clamp_min(1e-12)
+                elif use_mxfp:
+                    block_amax = grp_view.abs().amax(dim=1).clamp_min(1e-12)
+                    scales[:, grp] = _mxfp4_scale_from_amax(block_amax)
                 else:
                     amax = grp_view.abs().amax(dim=1).clamp_min_(1e-12)
                     scales[:, grp] = amax / gmax
@@ -836,7 +1038,8 @@ def quantize_weight(
     """Dispatch to the requested quantizer.
 
     ``quantizer`` is one of ``"rtn"``, ``"rtn_residual"``, ``"gptq"``.
-    ``weight_format`` selects the number grid (``"int"``/``"fp"``/``"nvfp"``).
+    ``weight_format`` selects the number grid
+    (``"int"``/``"fp"``/``"nvfp"``/``"mxfp"``).
     All three quantizers support all formats — GPTQ's error-compensation loop
     is grid-agnostic.
     """
@@ -893,6 +1096,12 @@ def dequantize(qw: QuantizedWeight) -> torch.Tensor:
             qw.weight_scale_2,
             group_size=qw.group_size,
         )
+    elif fmt == "mxfp":
+        out = mxfp4_dequantize(
+            qw.qweight,
+            qw.weight_scale,
+            group_size=qw.group_size,
+        )
     elif fmt in ("int", "fp"):
         out = _int_fp_dequantize(
             qw.qweight,
@@ -902,7 +1111,7 @@ def dequantize(qw: QuantizedWeight) -> torch.Tensor:
         )
     else:
         raise ValueError(
-            f"weight_format must be 'int', 'fp', or 'nvfp', got {fmt!r}."
+            f"weight_format must be 'int', 'fp', 'nvfp', or 'mxfp', got {fmt!r}."
         )
     if qw.residual is not None:
         out = out + qw.residual.to(torch.float32)
@@ -912,12 +1121,16 @@ def dequantize(qw: QuantizedWeight) -> torch.Tensor:
 __all__ = [
     "FP4_E2M1_MAX",
     "FP8_E4M3_MAX",
+    "MXFP4_BLOCK_SIZE",
     "NO_QUANT_BITS",
     "NVFP4_BLOCK_SIZE",
     "QuantizedWeight",
     "dequantize",
     "gptq_quantize",
     "is_no_quant",
+    "mxfp4_dequantize",
+    "mxfp4_quantize",
+    "mxfp4_quantize_activation",
     "no_quantize",
     "nvfp4_dequantize",
     "nvfp4_quantize",

@@ -95,6 +95,21 @@ def restore_expert_ops_for_grad(
     restore_linears_for_grad(linears or [])
 
 
+def release_inference_mode_indices(scheduler: Any) -> None:
+    """Drop index tensors that warmup created under ``torch.inference_mode``.
+
+    Those indices are reused by later forwards. Autograd cannot save them
+    when the action-sensitivity backward writes K/V.
+    """
+    cache = getattr(scheduler, "_layout_cache", None)
+    if isinstance(cache, dict):
+        cache.clear()
+    runner = getattr(scheduler, "expert_runner", None)
+    buf = getattr(runner, "write_indices_suffix_buf", None)
+    if torch.is_tensor(buf) and torch.is_inference(buf):
+        runner.write_indices_suffix_buf = buf.detach().clone()
+
+
 @contextlib.contextmanager
 def differentiable_inference_context(scheduler: Any) -> Iterator[None]:
     """Patch pi0.5 runners for one Fisher / differentiable calibration pass.
@@ -103,6 +118,7 @@ def differentiable_inference_context(scheduler: Any) -> Iterator[None]:
     other autograd shims required by :func:`differentiable_step`. Restores all
     patches on exit.
     """
+    release_inference_mode_indices(scheduler)
     attn = patch_attention_for_grad(scheduler, llm=True, expert=True)
     heads = patch_action_heads_for_grad(scheduler)
     llm_ops = patch_llm_ops_for_grad(scheduler)
@@ -358,6 +374,7 @@ __all__ = [
     "patch_action_heads_for_grad",
     "patch_expert_ops_for_grad",
     "patch_llm_ops_for_grad",
+    "release_inference_mode_indices",
     "reset_differentiable_state",
     "restore_action_heads_for_grad",
     "restore_expert_ops_for_grad",

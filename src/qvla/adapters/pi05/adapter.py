@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 from contextlib import contextmanager
 from dataclasses import replace
@@ -59,10 +60,11 @@ class PI05Adapter(ModelAdapter):
         if self._engine is None:
             raise RuntimeError("warmup_for_calibration() requires build_model() first.")
         self._ensure_processor()
+        n_cams = int(self.cfg.num_real_cameras)
         dummy_obs = {
             "images": {
-                "image": np.zeros((256, 256, 3), dtype=np.uint8),
-                "wrist_image": np.zeros((256, 256, 3), dtype=np.uint8),
+                f"camera_{index}": np.zeros((256, 256, 3), dtype=np.uint8)
+                for index in range(n_cams)
             },
             "states": np.zeros(self.cfg.state_dim, dtype=np.float32),
             "task_description": "pad " * self.cfg.tokenizer_max_length,
@@ -85,7 +87,7 @@ class PI05Adapter(ModelAdapter):
         batch: dict,
         *,
         token_scope: str,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Keep image (and optionally lang_pad) tokens for adaptive tip-clip fit."""
         if token_scope not in ("all", "image", "image_lang_pad"):
             raise ValueError(
@@ -115,11 +117,16 @@ class PI05Adapter(ModelAdapter):
             )
         if token_scope == "all":
             return torch.ones(n_ps, dtype=torch.bool)
-        keep = torch.zeros(n_ps, dtype=torch.bool)
-        keep[:n_img] = True
+        # Layout: [image | language | lang_pad]. ``image`` returns (tip, rest)
+        # so pad is ignored; otherwise rest is the complement of tip.
+        tip = torch.zeros(n_ps, dtype=torch.bool)
+        tip[:n_img] = True
         if token_scope == "image_lang_pad":
-            keep[n_img + lang_len : n_ps] = True
-        return keep
+            tip[n_img + lang_len : n_ps] = True
+            return tip
+        rest = torch.zeros(n_ps, dtype=torch.bool)
+        rest[n_img : n_img + lang_len] = True
+        return tip, rest
 
     def forward_for_calibration(
         self,
@@ -232,6 +239,74 @@ class PI05Adapter(ModelAdapter):
         if self._engine is None:
             return None
         return self._engine.entry.model
+
+    @contextmanager
+    def engine_batch_size(self, max_batch_size: int):
+        """Size the pi0.5 scheduler for ``max_batch_size``, then restore it.
+
+        Drops the current scheduler before building the next one, so only one
+        KV cache is resident. The loaded model object is unchanged.
+        """
+        if self._engine is None or self._engine.entry.model is None:
+            raise RuntimeError("engine_batch_size() requires build_model() first.")
+        if self._engine.entry.scheduler is None:
+            raise RuntimeError("engine_batch_size() requires a live pi05 scheduler.")
+        requested = int(max_batch_size)
+        if requested < 1:
+            raise ValueError(f"max_batch_size must be >= 1, got {requested}.")
+        old = self._engine.entry.scheduler
+        current = int(old.max_batch_size)
+        if current == requested:
+            yield
+            return
+        spec = (
+            self._engine.entry.model,
+            int(old.num_images),
+            old.device,
+            bool(old.vision_runner.use_cuda_graph),
+        )
+        try:
+            self._swap_scheduler(spec, requested)
+            yield
+        finally:
+            sched = self._engine.entry.scheduler
+            if sched is None or int(sched.max_batch_size) != current:
+                self._swap_scheduler(spec, current)
+
+    def _swap_scheduler(self, spec: tuple, max_batch_size: int) -> None:
+        from phyai.models.pi05.scheduler_ws1_pi05 import PI05WS1Scheduler
+
+        model, num_images, device, use_cuda_graph = spec
+        entry = self._engine.entry
+        if entry.model is not model:
+            raise RuntimeError(
+                "pi05 entry model changed; refusing to rebuild the scheduler."
+            )
+        old = entry.scheduler
+        if old is not None:
+            old.close()
+            entry.scheduler = None
+            del old
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        scheduler = PI05WS1Scheduler(
+            model,
+            max_batch_size=int(max_batch_size),
+            num_images=int(num_images),
+            device=device,
+            use_cuda_graph=bool(use_cuda_graph),
+        )
+        scheduler.setup()
+        if int(scheduler.max_batch_size) != int(max_batch_size):
+            raise RuntimeError(
+                f"pi05 scheduler max_batch_size={scheduler.max_batch_size}, "
+                f"expected {max_batch_size}."
+            )
+        if entry.model is not model:
+            raise RuntimeError("pi05 scheduler setup replaced the loaded model.")
+        entry.scheduler = scheduler
+        self.warmup_for_calibration(model)
 
     def calibration_noise_spec(self):
         from qvla.build.calibration_noise import CalibrationNoiseSpec

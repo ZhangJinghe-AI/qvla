@@ -75,8 +75,6 @@ def estimate_xtx_bytes(
 # Packed LLM / prefix-KV length when the engine layout is not available.
 # pi0.5: ~256 PaliGemma image tokens + short language/pad. GR00T: Qwen3-VL prefix.
 _LLM_CLIP_TOKENS = {"pi05": 384, "groot_n17": 512}
-# GR00T cross-attn K/V keep one concat of VL tokens (not per denoise step).
-_DIT_PREFIX_KV_TOKENS = {"pi05": 384, "groot_n17": 512}
 
 
 def clip_buffer_tokens_per_sample(
@@ -91,16 +89,16 @@ def clip_buffer_tokens_per_sample(
     """How many fp16 rows one layer keeps for adaptive clip, per calib sample.
 
     DiT denoise-loop linears buffer each Euler step separately, so this is
-    ``seq * num_steps``. Prefix-only K/V and LLM prefixes are a single concat.
+    ``seq * num_steps``. LLM prefixes (including GR00T cross-attn K/V, which
+    are classified as LLM) are a single concat.
     Unknown ``model_kind`` keeps ``fallback`` (legacy 512).
     """
+    del name
     if model_kind not in _LLM_CLIP_TOKENS:
         return fallback
     if scope == "llm":
         return _LLM_CLIP_TOKENS[model_kind]
     steps = max(int(num_steps), 1)
-    if name.endswith("to_k") or name.endswith("to_v"):
-        return _DIT_PREFIX_KV_TOKENS[model_kind]
     if chunk_size is None or int(chunk_size) < 1:
         return fallback * steps
     seq = int(chunk_size) + (1 if model_kind == "groot_n17" else 0)
@@ -115,10 +113,32 @@ def estimate_adaptive_clip_bytes(
     model_kind: str | None = None,
     chunk_size: int | None = None,
     num_steps_by_scope: dict[str, int] | None = None,
+    outlier_std_k: float = 0.0,
+    outlier_kappa: float = 0.0,
 ) -> int:
-    """Estimate bytes for adaptive clip tip buffers (fp16, all tokens kept)."""
-    total = 0
+    """Estimate bytes for adaptive clip collector state.
+
+    ``outlier_std_k>0`` streams O(channels) Welford tip stats (independent of
+    ``num_samples``). ``outlier_kappa>0`` buffers tip |x| fp16 tokens.
+    """
+    std_k = float(outlier_std_k)
+    kappa = float(outlier_kappa)
+    if std_k > 0.0 and kappa > 0.0:
+        raise ValueError(
+            "estimate_adaptive_clip_bytes: outlier_std_k and outlier_kappa "
+            "are mutually exclusive."
+        )
     steps_map = num_steps_by_scope or {}
+    if std_k > 0.0:
+        total = 0
+        for _name, scope, mod in targets:
+            d = int(getattr(mod, "in_features"))
+            steps = max(int(steps_map.get(scope, 1)), 1)
+            # mean, m2, amax, rest_amax: 4 * C * fp32; flat scalars ~24B
+            total += steps * (4 * d * 4 + 24)
+        return total
+    # kappa (or unspecified): tip token buffer estimate
+    total = 0
     for name, scope, mod in targets:
         d = int(getattr(mod, "in_features"))
         n_tok = clip_buffer_tokens_per_sample(
@@ -160,6 +180,8 @@ def choose_collector_device(
             model_kind=model_kind,
             chunk_size=chunk_size,
             num_steps_by_scope=num_steps_by_scope,
+            outlier_std_k=float(amax_plan.outlier_std_k),
+            outlier_kappa=float(amax_plan.outlier_kappa),
         )
     buffer_gib = buffer_bytes / (1 << 30)
 

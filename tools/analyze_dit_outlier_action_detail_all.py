@@ -160,6 +160,7 @@ def _run_all(
     normal_ref_l1: bool = False,
     normal_ref_mode: str = "unselected_std",
     normal_full_clip: bool = False,
+    mad_floor_both_clip: bool = False,
     allow_empty: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor] | None, SiteStats]:
     capture = baseline_activations is None
@@ -170,15 +171,19 @@ def _run_all(
         + int(complement_amax_l1)
         + int(leftover_pool_l1)
         + int(normal_ref_l1)
+        + int(mad_floor_both_clip)
     )
     if l1_modes > 1:
         raise ValueError(
             "Choose at most one of per_channel_l1, complement_l1, "
-            "complement_amax_l1, leftover_pool_l1, normal_ref_l1."
+            "complement_amax_l1, leftover_pool_l1, normal_ref_l1, "
+            "mad_floor_both_clip."
         )
     extra_l1 = l1_modes > 0
     if normal_full_clip and not normal_ref_l1:
         raise ValueError("normal_full_clip requires normal_ref_l1.")
+    if mad_floor_both_clip and kind != "selective":
+        raise ValueError("mad_floor_both_clip requires kind='selective'.")
     if target_step is not None and not (0 <= int(target_step) < num_steps):
         raise ValueError(
             f"target_step must be in [0, {num_steps}), got {target_step}."
@@ -403,6 +408,19 @@ def _run_all(
                     clipped = detail._apply_ref_excess_frac(
                         live, plan.t_ref, plan.normal, plan.frac
                     )
+            elif mad_floor_both_clip:
+                plan = detail._mad_floor_both_plan(
+                    live,
+                    std_k=std_k,
+                    skip_first_token=skip_first_token,
+                )
+                has_clip = plan.over.any()
+                n_clipped_t.add_(has_clip.to(torch.int64))
+                outlier_count_t.add_(plan.over.sum())
+                selected_channels_t.add_(plan.over.any(dim=0).sum())
+                removed = detail._removed_l1_from_over(values, plan.bounds, plan.over)
+                removed_pct_sum.add_((100.0 * removed / site_l1).to(torch.float64))
+                clipped = detail._apply_outlier(live, plan.bounds, plan.over)
             elif complement_amax_l1:
                 plan = detail._complement_amax_plan(
                     values,

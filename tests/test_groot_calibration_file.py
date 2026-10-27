@@ -57,6 +57,41 @@ def test_file_batch_to_groot_obs_passthrough():
     assert file_batch_to_groot_obs(ready, _libero_processor_stub()) is ready
 
 
+def test_file_batch_to_groot_obs_maps_harness_camera_order():
+    img = np.zeros((8, 8, 3), dtype=np.uint8)
+    batch = {
+        "images": {"agentview": img, "wrist": img + 1},
+        "states": np.arange(8, dtype=np.float32),
+        "task_description": "pick",
+    }
+    obs = file_batch_to_groot_obs(batch, _libero_processor_stub())
+    np.testing.assert_array_equal(obs["video"]["image"][0, 0], img)
+    np.testing.assert_array_equal(obs["video"]["wrist_image"][0, 0], img + 1)
+
+
+def test_file_batch_to_groot_obs_single_camera_simpler():
+    video = SimpleNamespace(modality_keys=["primary"], delta_indices=[0])
+    state = SimpleNamespace(modality_keys=["x"], delta_indices=[0])
+    language = SimpleNamespace(
+        modality_keys=["annotation.human.action.task_description"],
+        delta_indices=[0],
+    )
+    processor = SimpleNamespace(
+        embodiment_tag="simpler",
+        modality_config={"video": video, "state": state, "language": language},
+        norm_params={"simpler": {"state": {"x": {"dim": 3}}}},
+    )
+    img = np.full((8, 8, 3), 7, dtype=np.uint8)
+    batch = {
+        "images": {"primary": img},
+        "states": np.arange(3, dtype=np.float32),
+        "task_description": "move near",
+    }
+    obs = file_batch_to_groot_obs(batch, processor)
+    assert list(obs["video"]) == ["primary"]
+    np.testing.assert_array_equal(obs["video"]["primary"][0, 0], img)
+
+
 def test_groot_outlier_token_keep_mask_image_and_pad():
     # left pad | img img | task | img | task | pad
     ids = torch.tensor([0, 10, 10, 5, 10, 6, 0])

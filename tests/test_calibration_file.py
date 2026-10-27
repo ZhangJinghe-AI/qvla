@@ -52,10 +52,58 @@ def test_save_load_roundtrip(tmp_path):
     save_calibration_dataset(path, batches, meta={"source": "test", "suite": "libero_object"})
     loaded, meta = load_calibration_dataset(path)
     assert meta["source"] == "test"
+    assert meta["version"] == 2
     assert meta["num_samples"] == 3
+    assert meta["camera_keys"] == ["image", "wrist_image"]
     assert len(loaded) == 3
     assert loaded[1]["task_description"] == "task 1"
     assert loaded[1]["images"]["image"].shape == (256, 256, 3)
+
+
+def test_save_load_preserves_arbitrary_camera_keys(tmp_path):
+    img = np.zeros((8, 8, 3), dtype=np.uint8)
+    batches = [
+        {
+            "images": {
+                "head_camera": img,
+                "left_camera": img + 1,
+                "right_camera": img + 2,
+            },
+            "states": np.zeros(14, dtype=np.float32),
+            "task_description": "robotwin",
+        },
+        {
+            "images": {
+                "head_camera": img + 3,
+                "left_camera": img + 4,
+                "right_camera": img + 5,
+            },
+            "states": np.ones(14, dtype=np.float32),
+            "task_description": "robotwin-2",
+        },
+    ]
+    path = tmp_path / "calib.npz"
+    save_calibration_dataset(path, batches, meta={"source": "rollout"})
+    loaded, meta = load_calibration_dataset(path)
+    assert meta["camera_keys"] == ["head_camera", "left_camera", "right_camera"]
+    assert list(loaded[0]["images"]) == ["head_camera", "left_camera", "right_camera"]
+    assert loaded[1]["states"].shape == (14,)
+
+
+def test_load_legacy_v1_file(tmp_path):
+    path = tmp_path / "legacy.npz"
+    np.savez_compressed(
+        path,
+        images=np.zeros((2, 4, 4, 3), dtype=np.uint8),
+        wrist_images=np.ones((2, 4, 4, 3), dtype=np.uint8),
+        states=np.zeros((2, 8), dtype=np.float32),
+        task_descriptions=np.asarray(["a", "b"], dtype=object),
+        meta_json=json.dumps({"version": 1, "num_samples": 2, "source": "legacy"}),
+    )
+    loaded, meta = load_calibration_dataset(path)
+    assert meta["version"] == 1
+    assert list(loaded[0]["images"]) == ["image", "wrist_image"]
+    assert loaded[1]["task_description"] == "b"
 
 
 def test_file_provider_cycles_when_requesting_more(tmp_path):

@@ -208,6 +208,38 @@ def test_noise_index_out_of_range_raises():
     _clear(adapter)
 
 
+def test_reproducible_mode_repeats_across_installs():
+    adapter = _FakeAdapter()
+    _clear(adapter)
+    install_per_sample_calibration_noise(
+        adapter, build_seed=0, noise_ensemble_k=2, mode="reproducible"
+    )
+    first = [
+        calibration_noise_for_sample_if_enabled(adapter, sample, noise_index=noise)
+        for sample in (0, 1)
+        for noise in (0, 1)
+    ]
+    _clear(adapter)
+    install_per_sample_calibration_noise(
+        adapter, build_seed=0, noise_ensemble_k=2, mode="reproducible"
+    )
+    second = [
+        calibration_noise_for_sample_if_enabled(adapter, sample, noise_index=noise)
+        for sample in (0, 1)
+        for noise in (0, 1)
+    ]
+    assert all(a is not None and b is not None and torch.equal(a, b) for a, b in zip(first, second))
+    assert not torch.equal(first[0], first[1])
+    assert not torch.equal(first[0], first[2])
+    _clear(adapter)
+    install_per_sample_calibration_noise(
+        adapter, build_seed=1, noise_ensemble_k=2, mode="reproducible"
+    )
+    other = calibration_noise_for_sample_if_enabled(adapter, 0, noise_index=0)
+    assert other is not None and not torch.equal(first[0], other)
+    _clear(adapter)
+
+
 def test_run_ids_differ_across_installs():
     a = new_calibration_noise_run_id(build_seed=0)
     b = new_calibration_noise_run_id(build_seed=0)

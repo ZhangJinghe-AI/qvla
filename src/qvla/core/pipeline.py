@@ -334,8 +334,13 @@ class PipelineBuild:
     clip_std_k_down: float = 0.0
     clip_std_k_up: float = 0.0
     clip_selective_channels: bool = False
+    clip_channel_select: str = "mad"
     clip_global: bool = False
     clip_skip_first_token: bool = False
+    clip_per_sample_max: bool = False
+    clip_output_budget: float = 0.0
+    clip_action_sensitivity: bool = False
+    clip_median_amax_ratio: float = 0.0
     # smooth config
     smooth_alpha: float = 0.5
     smooth_epsilon: float = 1e-5
@@ -385,8 +390,13 @@ class PipelineBuild:
                 outlier_std_k_down=self.clip_std_k_down,
                 outlier_std_k_up=self.clip_std_k_up,
                 outlier_selective_channels=self.clip_selective_channels,
+                outlier_channel_select=self.clip_channel_select,
                 outlier_global=self.clip_global,
                 outlier_skip_first_token=self.clip_skip_first_token,
+                outlier_per_sample_max=self.clip_per_sample_max,
+                outlier_output_budget=self.clip_output_budget,
+                outlier_action_sensitivity=self.clip_action_sensitivity,
+                outlier_median_amax_ratio=self.clip_median_amax_ratio,
             )
         if step == "smooth":
             if self.smooth_act_percentile < 100.0:

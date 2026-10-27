@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 from contextlib import contextmanager
 
@@ -244,6 +245,72 @@ class GR00TAdapter(ModelAdapter):
         if self._engine is None:
             return None
         return self._engine.entry.model
+
+    @contextmanager
+    def engine_batch_size(self, max_batch_size: int):
+        """Size the GR00T scheduler for ``max_batch_size``, then restore it.
+
+        Drops the current scheduler before building the next one, so only one
+        cache is resident. The loaded model object is unchanged.
+        """
+        if self._engine is None or self._engine.entry.model is None:
+            raise RuntimeError("engine_batch_size() requires build_model() first.")
+        if self._engine.entry.scheduler is None:
+            raise RuntimeError("engine_batch_size() requires a live GR00T scheduler.")
+        requested = int(max_batch_size)
+        if requested < 1:
+            raise ValueError(f"max_batch_size must be >= 1, got {requested}.")
+        old = self._engine.entry.scheduler
+        current = int(old.max_batch_size)
+        if current == requested:
+            yield
+            return
+        spec = (
+            self._engine.entry.model,
+            old.device,
+            bool(old.use_cuda_graph),
+        )
+        try:
+            self._swap_scheduler(spec, requested)
+            yield
+        finally:
+            sched = self._engine.entry.scheduler
+            if sched is None or int(sched.max_batch_size) != current:
+                self._swap_scheduler(spec, current)
+
+    def _swap_scheduler(self, spec: tuple, max_batch_size: int) -> None:
+        from phyai.models.gr00t_n17.scheduler_ws1_gr00t_n17 import GR00TN17WS1Scheduler
+
+        model, device, use_cuda_graph = spec
+        entry = self._engine.entry
+        if entry.model is not model:
+            raise RuntimeError(
+                "GR00T entry model changed; refusing to rebuild the scheduler."
+            )
+        old = entry.scheduler
+        if old is not None:
+            old.close()
+            entry.scheduler = None
+            del old
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        scheduler = GR00TN17WS1Scheduler(
+            model,
+            max_batch_size=int(max_batch_size),
+            device=device,
+            use_cuda_graph=bool(use_cuda_graph),
+        )
+        scheduler.setup()
+        if int(scheduler.max_batch_size) != int(max_batch_size):
+            raise RuntimeError(
+                f"GR00T scheduler max_batch_size={scheduler.max_batch_size}, "
+                f"expected {max_batch_size}."
+            )
+        if entry.model is not model:
+            raise RuntimeError("GR00T scheduler setup replaced the loaded model.")
+        entry.scheduler = scheduler
+        self.warmup_for_calibration(model)
 
     def calibration_noise_spec(self):
         from qvla.build.calibration_noise import CalibrationNoiseSpec

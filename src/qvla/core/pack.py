@@ -66,7 +66,7 @@ class LayerPack:
 
     # Quantized weight codes. Storage: (out_features, in_features) int8.
     # For "int": signed symmetric codes in [-8, 7].
-    # For "fp"/"nvfp": E2M1 codes where abs(code) indexes the magnitude table.
+    # For "fp"/"nvfp"/"mxfp": E2M1 codes where abs(code) indexes the magnitude table.
     qweight: torch.Tensor
     weight_scale: torch.Tensor     # (N,) per-channel or (N, K/group_size)
     group_size: int
@@ -80,7 +80,10 @@ class LayerPack:
     act_bits: int
     act_scale_mode: str            # "per_step" | "static" | "dynamic"
     act_scale_table: torch.Tensor | None  # per_channel: (in_features,) or (num_steps, in_features);
-                                          # per_token: (num_tokens,) or (num_steps, num_tokens)
+                                          # per_token: (num_tokens,) or (num_steps, num_tokens);
+                                          # nvfp static per_block: (in_features/group_size,);
+                                          # nvfp per_step per_block: (num_steps, in_features/group_size)
+                                          # mxfp: None (dynamic only)
 
     # Optional bias (kept full-precision; tiny memory).
     bias: torch.Tensor | None
@@ -92,11 +95,11 @@ class LayerPack:
     extras: dict[str, Any] = field(default_factory=dict)
     act_scale_granularity: str = "per_channel"  # "per_channel" | "per_token" | "per_block"
     # Number format: "int" (default), "fp" (E2M1 single-level),
-    # "nvfp" (official NVFP4 two-level).
+    # "nvfp" (NVFP4 two-level), "mxfp" (OCP MXFP4 UE8M0, block 32).
     weight_format: str = "int"
-    # NVFP4 per-block FP8 scales ``(N, K/16)``; None for int/fp.
+    # NVFP4 per-block FP8 scales ``(N, K/16)``; None for int/fp/mxfp.
     weight_scale_2: torch.Tensor | None = None
-    # Activation number format: "int", "fp" (E2M1), "nvfp" (online NVFP4).
+    # Activation number format: "int", "fp" (E2M1), "nvfp" (NVFP4), "mxfp" (MXFP4).
     act_format: str = "int"
 
     def state_dict(self) -> dict:

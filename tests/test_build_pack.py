@@ -128,6 +128,7 @@ def test_dit_clip_override():
             "--dit-pipeline", "clip",
             "--dit-act-outlier-std-k", "3",
             "--dit-act-outlier-selective-channels",
+            "--dit-act-outlier-channel-select", "mad",
             "--dit-act-outlier-fit-tokens", "all",
         ]
     )
@@ -136,6 +137,41 @@ def test_dit_clip_override():
     assert cfg.dit.act_outlier_std_k == 3.0
     assert cfg.dit.act_outlier_selective_channels is True
     assert cfg.dit.act_outlier_fit_tokens == "all"
+    assert cfg.dit.act_outlier_per_sample_max is False
+
+
+def test_dit_clip_reduce_override():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--dit-pipeline", "clip",
+            "--dit-act-outlier-std-k", "3",
+            "--dit-act-outlier-selective-channels",
+            "--dit-act-outlier-channel-select", "mad",
+            "--dit-act-outlier-fit-tokens", "all",
+            "--dit-act-outlier-per-sample-max",
+        ]
+    )
+    cfg = build_pack.build_config_from_args(args)
+    assert cfg.dit.act_outlier_per_sample_max is True
+    assert cfg.llm.act_outlier_per_sample_max is False
+
+
+def test_llm_clip_reduce_per_sample_max_raises():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--llm-pipeline", "clip",
+            "--llm-act-outlier-std-k", "3",
+            "--llm-act-outlier-per-sample-max",
+        ]
+    )
+    with pytest.raises(NotImplementedError, match="not implemented"):
+        build_pack.build_config_from_args(args)
 
 
 def test_dit_clip_std_k_down_up_override():
@@ -149,6 +185,7 @@ def test_dit_clip_std_k_down_up_override():
             "--dit-act-outlier-std-k-down", "0.5",
             "--dit-act-outlier-std-k-up", "0.5",
             "--dit-act-outlier-selective-channels",
+            "--dit-act-outlier-channel-select", "mad",
             "--dit-act-outlier-fit-tokens", "all",
         ]
     )
@@ -158,6 +195,124 @@ def test_dit_clip_std_k_down_up_override():
     assert cfg.dit.act_outlier_std_k_up == 0.5
     assert cfg.llm.act_outlier_std_k_down == 0.0
     assert cfg.llm.act_outlier_std_k_up == 0.0
+
+
+def test_dit_output_budget_override():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--dit-pipeline", "clip",
+            "--dit-act-outlier-std-k", "3",
+            "--dit-act-outlier-fit-tokens", "all",
+            "--dit-act-outlier-output-budget", "0.001",
+        ]
+    )
+    cfg = build_pack.build_config_from_args(args)
+    assert cfg.dit.act_outlier_output_budget == 0.001
+    assert cfg.llm.act_outlier_output_budget == 0.0
+
+
+def test_dit_action_sensitivity_override():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--dit-pipeline", "clip",
+            "--dit-act-outlier-std-k", "3",
+            "--dit-act-outlier-fit-tokens", "all",
+            "--dit-act-outlier-output-budget", "0.001",
+            "--dit-act-outlier-action-sensitivity",
+        ]
+    )
+    cfg = build_pack.build_config_from_args(args)
+    assert cfg.dit.act_outlier_action_sensitivity is True
+    assert cfg.llm.act_outlier_action_sensitivity is False
+
+
+def test_llm_action_sensitivity_raises():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--llm-pipeline", "clip",
+            "--llm-act-outlier-std-k", "3",
+            "--llm-act-outlier-fit-tokens", "all",
+            "--llm-act-outlier-output-budget", "0.001",
+            "--llm-act-outlier-action-sensitivity",
+        ]
+    )
+    with pytest.raises(ValueError, match="act_outlier_action_sensitivity is DiT-only"):
+        build_pack.build_config_from_args(args)
+
+
+def test_dit_output_budget_rejects_per_sample_max():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--dit-pipeline", "clip",
+            "--dit-act-outlier-std-k", "3",
+            "--dit-act-outlier-fit-tokens", "all",
+            "--dit-act-outlier-per-sample-max",
+            "--dit-act-outlier-output-budget", "0.001",
+        ]
+    )
+    with pytest.raises(ValueError, match="act_outlier_output_budget"):
+        build_pack.build_config_from_args(args)
+
+
+def test_llm_median_amax_ratio_override():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--llm-pipeline", "clip",
+            "--llm-act-outlier-std-k", "3",
+            "--llm-act-outlier-fit-tokens", "image",
+            "--llm-act-outlier-median-amax-ratio", "0.05",
+        ]
+    )
+    cfg = build_pack.build_config_from_args(args)
+    assert cfg.llm.act_outlier_median_amax_ratio == 0.05
+    assert cfg.dit.act_outlier_median_amax_ratio == 0.0
+
+
+def test_dit_median_amax_ratio_raises():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--dit-pipeline", "clip",
+            "--dit-act-outlier-std-k", "3",
+            "--dit-act-outlier-fit-tokens", "image",
+            "--dit-act-outlier-median-amax-ratio", "0.05",
+        ]
+    )
+    with pytest.raises(ValueError, match="LLM-only"):
+        build_pack.build_config_from_args(args)
+
+
+def test_llm_output_budget_raises():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--llm-pipeline", "clip",
+            "--llm-act-outlier-std-k", "3",
+            "--llm-act-outlier-fit-tokens", "all",
+            "--llm-act-outlier-output-budget", "0.001",
+        ]
+    )
+    with pytest.raises(ValueError, match="DiT-only"):
+        build_pack.build_config_from_args(args)
 
 
 def test_llm_clip_std_k_down_up_raises():
@@ -184,6 +339,7 @@ def test_dit_clip_skip_first_override():
             "--dit-pipeline", "clip",
             "--dit-act-outlier-std-k", "3",
             "--dit-act-outlier-selective-channels",
+            "--dit-act-outlier-channel-select", "mad",
             "--dit-act-outlier-fit-tokens", "skip_first",
         ]
     )
@@ -200,6 +356,7 @@ def test_pi05_dit_clip_skip_first_raises():
             "--dit-pipeline", "clip",
             "--dit-act-outlier-std-k", "3",
             "--dit-act-outlier-selective-channels",
+            "--dit-act-outlier-channel-select", "mad",
             "--dit-act-outlier-fit-tokens", "skip_first",
         ]
     )
@@ -216,6 +373,7 @@ def test_dit_clip_without_all_tokens_raises():
             "--dit-pipeline", "clip",
             "--dit-act-outlier-std-k", "3",
             "--dit-act-outlier-selective-channels",
+            "--dit-act-outlier-channel-select", "mad",
         ]
     )
     with pytest.raises(ValueError, match="act_outlier_fit_tokens"):
@@ -231,11 +389,78 @@ def test_selective_channel_clip_override():
             "--llm-pipeline", "clip",
             "--llm-act-outlier-std-k", "3",
             "--llm-act-outlier-selective-channels",
+            "--llm-act-outlier-channel-select", "mad",
         ]
     )
     cfg = build_pack.build_config_from_args(args)
     assert cfg.llm.act_outlier_selective_channels is True
+    assert cfg.llm.act_outlier_channel_select == "mad"
     assert cfg.dit.act_outlier_selective_channels is False
+
+
+def test_channel_select_mean_std_override():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--dit-pipeline", "clip",
+            "--dit-act-outlier-std-k", "3",
+            "--dit-act-outlier-selective-channels",
+            "--dit-act-outlier-channel-select", "mean_std",
+            "--dit-act-outlier-fit-tokens", "all",
+        ]
+    )
+    cfg = build_pack.build_config_from_args(args)
+    assert cfg.dit.act_outlier_channel_select == "mean_std"
+    assert cfg.llm.act_outlier_channel_select is None
+
+
+def test_channel_select_required_when_selective():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--llm-pipeline", "clip",
+            "--llm-act-outlier-std-k", "3",
+            "--llm-act-outlier-selective-channels",
+        ]
+    )
+    with pytest.raises(ValueError, match="act_outlier_channel_select"):
+        build_pack.build_config_from_args(args)
+
+
+def test_channel_select_mad_requires_selective():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--dit-pipeline", "clip",
+            "--dit-act-outlier-std-k", "3",
+            "--dit-act-outlier-channel-select", "mad",
+            "--dit-act-outlier-fit-tokens", "all",
+        ]
+    )
+    with pytest.raises(ValueError, match="requires act_outlier_selective_channels"):
+        build_pack.build_config_from_args(args)
+
+
+def test_channel_select_mean_std_requires_selective():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--dit-pipeline", "clip",
+            "--dit-act-outlier-std-k", "3",
+            "--dit-act-outlier-channel-select", "mean_std",
+            "--dit-act-outlier-fit-tokens", "all",
+        ]
+    )
+    with pytest.raises(ValueError, match="requires act_outlier_selective_channels"):
+        build_pack.build_config_from_args(args)
 
 
 def test_global_clip_override():

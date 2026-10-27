@@ -29,6 +29,9 @@ from qvla.config import QVLAConfig, ScopeConfig
 from qvla.core.clip import (
     channel_outlier_mean_std_amax,
     layer_outlier_mean_std_amax,
+    select_channels_by_mean_std_amax,
+    select_channels_by_robust_amax,
+    select_outlier_channels,
     selective_channel_outlier_mean_std_amax,
 )
 from qvla.core.pack import LayerPack, Pack
@@ -474,12 +477,8 @@ def test_original_mean_std_path_is_bit_identical_when_selective_is_disabled():
     stats.init(x.shape[1], num_steps=1, device="cpu", amax_plan=plan)
     stats.update(x, step=0)
 
-    # Adaptive chunks are intentionally buffered as fp16 by the existing path.
-    expected = channel_outlier_mean_std_amax(
-        x.abs().to(torch.float16),
-        std_k=3.0,
-    )
-    assert torch.equal(stats.act_channel_inner_amax(), expected)
+    expected = channel_outlier_mean_std_amax(x.abs(), std_k=3.0)
+    torch.testing.assert_close(stats.act_channel_inner_amax(), expected)
 
 
 def test_selective_mean_std_clips_only_robustly_large_amax_channels():
@@ -504,6 +503,78 @@ def test_selective_mean_std_rejects_zero_cross_channel_mad():
         selective_channel_outlier_mean_std_amax(x, std_k=3.0)
 
 
+def test_mean_std_channel_select_is_population_mean_plus_3std():
+    values = torch.tensor([1.0, 1.2, 1.1, 1.3, 1.4, 1.15, 1.25, 6.0])
+    selected, center, std, threshold = select_channels_by_mean_std_amax(values)
+    expected_std = values.std(unbiased=False)
+    expected_thr = values.mean() + 3.0 * expected_std
+    torch.testing.assert_close(center, values.mean())
+    torch.testing.assert_close(std, expected_std)
+    torch.testing.assert_close(threshold, expected_thr)
+    assert torch.equal(selected, values > expected_thr)
+    mad_selected, _, _, _ = select_channels_by_robust_amax(values)
+    assert not torch.equal(selected, mad_selected)
+
+
+def test_mean_std_channel_select_rejects_zero_std():
+    with pytest.raises(RuntimeError, match="positive cross-channel std"):
+        select_channels_by_mean_std_amax(torch.ones(8))
+
+
+def test_select_outlier_channels_mad_matches_robust_amax():
+    values = torch.tensor([1.0, 1.2, 1.1, 1.3, 1.4, 1.15, 1.25, 6.0])
+    got = select_outlier_channels(values, "mad")
+    expected = select_channels_by_robust_amax(values)
+    for left, right in zip(got, expected, strict=True):
+        if left.dtype == torch.bool:
+            assert torch.equal(left, right)
+        else:
+            torch.testing.assert_close(left, right)
+
+
+def test_select_outlier_channels_rejects_unknown_method():
+    with pytest.raises(ValueError, match="mean_std"):
+        select_outlier_channels(torch.tensor([1.0, 2.0, 3.0]), "median")
+
+
+def test_adaptive_inner_mean_std_channel_select():
+    from qvla.build.collector import AmaxCollectPlan, LayerStats
+
+    hard = torch.tensor([1.0, 1.2, 1.1, 1.3, 1.4, 1.15, 1.25, 6.0])
+    x = hard.unsqueeze(0).repeat(16, 1) / 2
+    x[0] = hard
+    plan = AmaxCollectPlan(
+        collect_adaptive_inner_channel=True,
+        outlier_std_k=3.0,
+        outlier_selective_channels=True,
+        outlier_channel_select="mean_std",
+    )
+    stats = LayerStats(in_features=hard.numel())
+    stats.init(hard.numel(), num_steps=1, device="cpu", amax_plan=plan)
+    stats.update(x, step=0)
+    abs_x = x.abs()
+    clipped = channel_outlier_mean_std_amax(abs_x, std_k=3.0)
+    selected, _, _, _ = select_channels_by_mean_std_amax(abs_x.amax(dim=0))
+    expected = torch.where(selected, clipped, abs_x.amax(dim=0))
+    torch.testing.assert_close(stats.act_channel_inner_amax(), expected)
+
+    mad_plan = AmaxCollectPlan(
+        collect_adaptive_inner_channel=True,
+        outlier_std_k=3.0,
+        outlier_selective_channels=True,
+    )
+    mad_stats = LayerStats(in_features=hard.numel())
+    mad_stats.init(hard.numel(), num_steps=1, device="cpu", amax_plan=mad_plan)
+    mad_stats.update(x, step=0)
+    torch.testing.assert_close(
+        mad_stats.act_channel_inner_amax(),
+        selective_channel_outlier_mean_std_amax(abs_x, std_k=3.0),
+    )
+    assert not torch.equal(
+        stats.act_channel_inner_amax(), mad_stats.act_channel_inner_amax()
+    )
+
+
 def test_pipeline_build_propagates_selective_channel_clip_to_plan():
     build = PipelineBuild(
         d=8,
@@ -517,6 +588,35 @@ def test_pipeline_build_propagates_selective_channel_clip_to_plan():
     )
     plan = build.step_amax_plan(0)
     assert plan.outlier_selective_channels is True
+    assert plan.outlier_channel_select == "mad"
+
+
+def test_scope_config_rejects_selective_without_channel_select():
+    with pytest.raises(ValueError, match="act_outlier_channel_select"):
+        ScopeConfig(
+            pipeline=("clip",),
+            act_outlier_std_k=3.0,
+            act_outlier_selective_channels=True,
+        )
+
+
+def test_scope_config_rejects_mean_std_channel_select_without_selective():
+    with pytest.raises(ValueError, match="requires act_outlier_selective_channels"):
+        ScopeConfig(
+            pipeline=("clip",),
+            act_outlier_std_k=3.0,
+            act_outlier_channel_select="mean_std",
+        )
+
+
+def test_scope_config_rejects_unknown_channel_select():
+    with pytest.raises(ValueError, match="act_outlier_channel_select"):
+        ScopeConfig(
+            pipeline=("clip",),
+            act_outlier_std_k=3.0,
+            act_outlier_selective_channels=True,
+            act_outlier_channel_select="median",  # type: ignore[arg-type]
+        )
 
 
 def test_scope_config_rejects_selective_channels_without_mean_std_clip():
@@ -544,6 +644,7 @@ def test_scope_config_rejects_global_clip_with_selective():
             act_outlier_std_k=3.0,
             act_outlier_global=True,
             act_outlier_selective_channels=True,
+            act_outlier_channel_select="mad",
         )
 
 
@@ -601,10 +702,7 @@ def test_adaptive_inner_global_clip_matches_layer_helper():
     stats = LayerStats(in_features=x.shape[1])
     stats.init(x.shape[1], num_steps=1, device="cpu", amax_plan=plan)
     stats.update(x, step=0)
-    expected = layer_outlier_mean_std_amax(
-        x.abs().to(torch.float16),
-        std_k=3.0,
-    )
+    expected = layer_outlier_mean_std_amax(x.abs(), std_k=3.0)
     torch.testing.assert_close(stats.act_channel_inner_amax(), expected)
 
 

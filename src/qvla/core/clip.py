@@ -21,6 +21,7 @@ import torch
 
 MAD_NORMAL_SCALE = 1.4826
 SELECTIVE_CHANNEL_MAD_K = 3.0
+SELECTIVE_CHANNEL_MEAN_STD_K = 3.0
 
 
 def scheduled_outlier_std_k(
@@ -111,6 +112,111 @@ def select_channels_by_robust_amax(
 
     threshold = center + SELECTIVE_CHANNEL_MAD_K * MAD_NORMAL_SCALE * mad
     return values > threshold, center, mad, threshold
+
+
+def select_channels_by_mean_std_amax(
+    channel_amax: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Select large channels with ``mean + 3*std`` of per-channel hard amax.
+
+    Population std (``unbiased=False``). Returns ``(selected, mean, std,
+    threshold)``. Zero or non-finite std raises; this helper does not fall
+    back to MAD or to selecting every channel.
+    """
+    if channel_amax.ndim != 1 or channel_amax.numel() < 2:
+        raise ValueError(
+            "select_channels_by_mean_std_amax expects a 1D tensor with at "
+            f"least two channels, got shape={tuple(channel_amax.shape)}."
+        )
+    values = channel_amax.detach().to(torch.float32)
+    if not bool(torch.isfinite(values).all().item()):
+        raise RuntimeError(
+            "selective channel clip requires finite per-channel activation amax."
+        )
+
+    center = values.mean()
+    std = values.std(unbiased=False)
+    if not bool(torch.isfinite(center).item()) or not bool(torch.isfinite(std).item()):
+        raise RuntimeError(
+            "selective channel clip produced non-finite mean/std statistics."
+        )
+    if float(std.item()) <= 0.0:
+        raise RuntimeError(
+            "selective channel clip requires positive cross-channel std; "
+            f"got std={float(std.item()):.6g}."
+        )
+
+    threshold = center + SELECTIVE_CHANNEL_MEAN_STD_K * std
+    return values > threshold, center, std, threshold
+
+
+def select_clip_by_output_energy(
+    amax: torch.Tensor,
+    candidate: torch.Tensor,
+    signal: torch.Tensor,
+    damage: torch.Tensor,
+    *,
+    relative_budget: float,
+) -> torch.Tensor:
+    """Keep ``mean+k·std`` only where predicted output energy stays in budget.
+
+    ``signal`` and ``damage`` are per-channel predicted output energies.
+    Channels are taken in descending ``(amax²-candidate²) / damage`` order
+    while their cumulative damage stays within ``relative_budget * sum(signal)``.
+    Unselected channels keep ``amax``. There is no alternate selector.
+    """
+    budget = float(relative_budget)
+    if not math.isfinite(budget) or budget <= 0.0:
+        raise ValueError(
+            f"relative_budget must be finite and > 0, got {relative_budget}."
+        )
+    tensors = (amax, candidate, signal, damage)
+    if any(t.ndim != 1 for t in tensors) or len({tuple(t.shape) for t in tensors}) != 1:
+        raise ValueError(
+            "output-energy clip expects four equal 1-D tensors, got "
+            + ", ".join(str(tuple(t.shape)) for t in tensors)
+        )
+    if not all(bool(torch.isfinite(t).all().item()) for t in tensors):
+        raise RuntimeError("output-energy clip received a non-finite tensor.")
+    benefit = (amax.square() - candidate.square()).clamp_min(0)
+    score = benefit / damage.clamp_min(1e-30)
+    order = torch.argsort(score, descending=True)
+    cumulative = torch.cumsum(damage[order], dim=0)
+    limit = budget * signal.sum().clamp_min(1e-30)
+    chosen = torch.zeros_like(benefit, dtype=torch.bool)
+    chosen[order] = (benefit[order] > 0) & (cumulative <= limit)
+    return torch.where(chosen, candidate, amax)
+
+
+def lower_median_is_below(below_count: torch.Tensor, n: int) -> torch.Tensor:
+    """Match ``torch.median``'s lower median being strictly below a threshold.
+
+    ``below_count`` is how many samples are strictly below that threshold.
+    """
+    if below_count.ndim != 1:
+        raise ValueError(
+            "below_count must be 1-D, got shape "
+            f"{tuple(below_count.shape)}."
+        )
+    count = int(n)
+    if count < 1:
+        raise ValueError(f"n must be >= 1, got {n}.")
+    return below_count >= (count + 1) // 2
+
+
+def select_outlier_channels(
+    channel_amax: torch.Tensor,
+    method: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch outlier-channel selection. ``method`` must be explicit."""
+    if method == "mad":
+        return select_channels_by_robust_amax(channel_amax)
+    if method == "mean_std":
+        return select_channels_by_mean_std_amax(channel_amax)
+    raise ValueError(
+        "outlier channel select method must be 'mad' or 'mean_std', "
+        f"got {method!r}."
+    )
 
 
 def channel_outlier_bulk_kappa_amax(
@@ -237,8 +343,10 @@ def selective_channel_outlier_mean_std_amax(
     ``amax_j > median(amax) + 3 * 1.4826 * MAD(amax)``.
 
     The selected channels use the existing per-channel ``mean + std_k*std``
-    threshold. Every unselected channel keeps its hard amax, so runtime
-    clipping is an exact no-op for that channel.
+    threshold. Every unselected channel keeps the hard amax of **these**
+    tokens (a no-op on this tensor). Tokens never passed in — e.g. PI05
+    lang pad under ``image`` — do not set ``a_j`` and are still clipped
+    at runtime when they exceed that threshold.
 
     This mode deliberately raises when MAD is zero or any derived statistic is
     non-finite. It does not silently fall back to clipping every channel.
@@ -259,11 +367,16 @@ def selective_channel_outlier_mean_std_amax(
 __all__ = [
     "MAD_NORMAL_SCALE",
     "SELECTIVE_CHANNEL_MAD_K",
+    "SELECTIVE_CHANNEL_MEAN_STD_K",
     "scheduled_outlier_std_k",
     "std_k_schedule_bounds",
     "channel_outlier_bulk_kappa_amax",
     "channel_outlier_mean_std_amax",
     "layer_outlier_mean_std_amax",
     "select_channels_by_robust_amax",
+    "select_channels_by_mean_std_amax",
+    "select_clip_by_output_energy",
+    "lower_median_is_below",
+    "select_outlier_channels",
     "selective_channel_outlier_mean_std_amax",
 ]

@@ -47,6 +47,7 @@ from qvla.core.quantize import (
     QuantizedWeight,
     FP4_E2M1_MAX,
     is_no_quant,
+    nvfp4_static_act_scales_from_channel_amax,
     percentile_amax,
     quantize_weight,
     symmetric_quant_range,
@@ -96,6 +97,7 @@ def _amax_collect_plan(scope_cfg: ScopeConfig) -> AmaxCollectPlan:
     """
     if _needs_offline_act_scale(scope_cfg):
         p = float(scope_cfg.act_percentile)
+        # per_block static (NVFP4) uses channel amax, then pools each group of 16.
         if scope_cfg.act_percentile_mode == "inner":
             if scope_cfg.act_scale_granularity == "per_token":
                 return AmaxCollectPlan(collect_inner_token=True, inner_percentile=p)
@@ -117,6 +119,7 @@ def _act_scale_amax(
         if scope_cfg.act_percentile_mode == "cross":
             return percentile_amax(stats.act_token_cross_amax(step=step), p)
         return stats.act_token_inner_amax(step=step)
+    # per_channel and NVFP4 static per_block both reduce over tokens per channel.
     if scope_cfg.act_percentile_mode == "cross":
         return percentile_amax(stats.act_channel_cross_amax(step=step), p)
     return stats.act_channel_inner_amax(step=step)
@@ -130,6 +133,42 @@ def _build_act_scale_table(
         return None
     if is_no_quant(scope_cfg.act_bits):
         return None
+    if scope_cfg.act_format == "nvfp":
+        if scope_cfg.act_scale_mode not in ("static", "per_step"):
+            raise ValueError(
+                "NVFP4 offline act_scale_table requires act_scale_mode "
+                f"'static' or 'per_step'; got {scope_cfg.act_scale_mode!r}."
+            )
+        if scope_cfg.act_scale_granularity != "per_block":
+            raise ValueError(
+                "NVFP4 offline act_scale_table requires "
+                f"act_scale_granularity='per_block', got "
+                f"{scope_cfg.act_scale_granularity!r}."
+            )
+        if scope_cfg.act_scale_mode == "static":
+            amax = _act_scale_amax(stats, scope_cfg)
+            return nvfp4_static_act_scales_from_channel_amax(
+                amax, group_size=scope_cfg.group_size
+            )
+        step_buf = (
+            stats.per_step_cross_channel_amax
+            if scope_cfg.act_percentile_mode == "cross"
+            else stats.per_step_inner_channel_amax
+        )
+        if step_buf is None or step_buf.ndim != 2 or step_buf.shape[0] < 1:
+            raise ValueError(
+                "NVFP4 per_step act_scale_table requires a populated "
+                f"per-step channel amax buffer; got {type(step_buf)} "
+                f"shape={None if step_buf is None else tuple(step_buf.shape)}."
+            )
+        rows = [
+            nvfp4_static_act_scales_from_channel_amax(
+                _act_scale_amax(stats, scope_cfg, step=s),
+                group_size=scope_cfg.group_size,
+            )
+            for s in range(int(step_buf.shape[0]))
+        ]
+        return torch.stack(rows, dim=0)
     _, act_qmax = symmetric_quant_range(scope_cfg.act_bits)
     grid_max = FP4_E2M1_MAX if scope_cfg.act_format == "fp" else float(act_qmax)
     if scope_cfg.act_scale_mode == "static":
@@ -241,6 +280,7 @@ def _run_transformed_calibration(
     progress_span: float,
     amax_plan_by_scope: dict[str, AmaxCollectPlan],
     adaptive_token_scope: str | None = None,
+    action_sensitivity: dict[str, torch.Tensor] | None = None,
 ) -> dict[str, LayerStats]:
     """Forward ``num_samples × K``; collect on ``transform.apply(x)``.
 
@@ -270,6 +310,13 @@ def _run_transformed_calibration(
         chunk_size=chunk_size,
         num_steps_by_scope=num_steps,
     )
+    output_budget = float(plan.outlier_output_budget)
+    median_ratio = float(plan.outlier_median_amax_ratio)
+    if output_budget > 0.0 and median_ratio > 0.0:
+        raise RuntimeError(
+            "output-budget clip and median/amax ratio cannot both be set."
+        )
+    n_passes = 2 if output_budget > 0.0 or median_ratio > 0.0 else 1
     with RotatedActivationCollector(
         targets,
         transforms,
@@ -278,13 +325,16 @@ def _run_transformed_calibration(
         amax_plan_by_scope=amax_plan_by_scope,
         noise_ensemble_k=k,
         dit_step_weights=dit_step_weights,
+        action_sensitivity=action_sensitivity,
     ) as collector:
         def step_cb(step: int) -> None:
             collector.set_current_step(step)
 
-        log_memory(f"{log_label}: before calibration loop")
-        with torch.inference_mode():
+        def _forward_batches(label: str, pass_index: int) -> None:
+            log_memory(f"{label}: before calibration loop")
             done = 0
+            span = progress_span / n_passes
+            base = progress_base + span * pass_index
             for i, batch in enumerate(adapter.iter_calibration_batches(num_samples)):
                 if (
                     adaptive_token_scope is not None
@@ -298,7 +348,7 @@ def _run_transformed_calibration(
                     collector.set_noise_index(noise_index)
                     logger.info(
                         "%s sample %d/%d noise %d/%d ...",
-                        log_label,
+                        label,
                         i + 1,
                         num_samples,
                         noise_index + 1,
@@ -313,14 +363,99 @@ def _run_transformed_calibration(
                     )
                     done += 1
                     if progress:
-                        frac = progress_base + progress_span * done / max(1, total)
+                        frac = base + span * done / max(1, total)
                         progress("calibrate", frac)
                 gc.collect()
                 torch.cuda.empty_cache()
                 if (i + 1) % 3 == 0 or i == num_samples - 1:
-                    log_memory(f"{log_label}: after sample {i + 1}/{num_samples}")
+                    log_memory(f"{label}: after sample {i + 1}/{num_samples}")
+
+        with torch.inference_mode():
+            _forward_batches(log_label, 0)
+            if output_budget > 0.0:
+                logger.info(
+                    "%s output-budget tail pass (budget=%g)",
+                    log_label,
+                    output_budget,
+                )
+                collector.arm_output_budget_tail()
+                _forward_batches(f"{log_label} tail", 1)
+                collector.apply_output_budget()
+            elif median_ratio > 0.0:
+                logger.info(
+                    "%s median/amax ratio pass (ratio=%g)",
+                    log_label,
+                    median_ratio,
+                )
+                collector.arm_median_amax_ratio()
+                _forward_batches(f"{log_label} median-ratio", 1)
+                collector.finish_median_amax_ratio()
     return {name: collector.stats[name] for name, _s, _m in targets}
 
+
+
+_ACTION_SENSITIVITY_PROBES = 8
+
+
+def _dit_action_sensitivity(
+    adapter: ModelAdapter,
+    targets: list[tuple[str, str, nn.Module]],
+    config: QVLAConfig,
+    num_samples: int,
+) -> dict[str, torch.Tensor]:
+    """Per-step g_c from input gradients. Does not change the global RNG."""
+    from qvla.build.fisher import compute_fisher_sensitivity, resolve_fisher_action_dim
+
+    cpu_state = torch.random.get_rng_state()
+    cuda_state = (
+        torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    )
+    torch.manual_seed(int(config.build_seed))
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(int(config.build_seed))
+    batch_size = int(config.action_sensitivity_batch_size)
+    if batch_size < 1:
+        raise ValueError(
+            "action_sensitivity_batch_size must be >= 1, "
+            f"got {batch_size}."
+        )
+    if num_samples % batch_size != 0:
+        raise ValueError(
+            "action-sensitivity batch size "
+            f"{batch_size} must divide num_samples "
+            f"{num_samples}. A short final batch would be padded to "
+            "max_batch_size and the channel reduction would no longer match "
+            "bs=1."
+        )
+    try:
+        logger.info(
+            "DiT action-sensitivity clip: input_grad, %d Hutchinson probes, "
+            "%d samples × %d noise, batch_size=%d.",
+            _ACTION_SENSITIVITY_PROBES,
+            num_samples,
+            config.noise_ensemble_k,
+            batch_size,
+        )
+        with adapter.engine_batch_size(batch_size):
+            return compute_fisher_sensitivity(
+                adapter,
+                targets,
+                action_dim=resolve_fisher_action_dim(adapter),
+                num_samples=num_samples,
+                num_dit_steps=int(config.dit.num_steps),
+                noise_ensemble_k=int(config.noise_ensemble_k),
+                action_timestep="all",
+                batch_size=batch_size,
+                fisher_type="input_grad",
+                method="hutchinson",
+                hutchinson_probes=_ACTION_SENSITIVITY_PROBES,
+                per_step=True,
+                hutchinson_seed=int(config.build_seed),
+            )
+    finally:
+        torch.random.set_rng_state(cpu_state)
+        if cuda_state is not None:
+            torch.cuda.set_rng_state_all(cuda_state)
 
 
 def _build_rotations_pipeline_wise(
@@ -374,10 +509,15 @@ def _build_rotations_pipeline_wise(
                 clip_selective_channels=bool(
                     scope_cfg.act_outlier_selective_channels
                 ),
+                clip_channel_select=scope_cfg.act_outlier_channel_select,
                 clip_global=bool(scope_cfg.act_outlier_global),
                 clip_skip_first_token=(
                     scope_cfg.act_outlier_fit_tokens == "skip_first"
                 ),
+                clip_per_sample_max=bool(scope_cfg.act_outlier_per_sample_max),
+                clip_output_budget=float(scope_cfg.act_outlier_output_budget),
+                clip_action_sensitivity=bool(scope_cfg.act_outlier_action_sensitivity),
+                clip_median_amax_ratio=float(scope_cfg.act_outlier_median_amax_ratio),
                 smooth_alpha=float(scope_cfg.smooth_alpha),
                 smooth_epsilon=float(scope_cfg.smooth_epsilon),
                 smooth_act_percentile=float(scope_cfg.smooth_act_percentile),
@@ -405,6 +545,19 @@ def _build_rotations_pipeline_wise(
                     step,
                     "+".join(pipeline[:step_index]) or "none",
                 )
+                action_sensitivity = None
+                if step == "clip" and scope_cfg.act_outlier_action_sensitivity:
+                    if scope != "dit" or step_index != 0:
+                        raise RuntimeError(
+                            "action-sensitivity clip is DiT-only and clip must "
+                            "be the first pipeline step."
+                        )
+                    action_sensitivity = _dit_action_sensitivity(
+                        adapter,
+                        scope_targets,
+                        config,
+                        num_samples,
+                    )
                 token_scope = None
                 if step == "clip" and amax_plan.collect_adaptive_inner_channel:
                     token_scope = scope_cfg.act_outlier_fit_tokens
@@ -421,6 +574,7 @@ def _build_rotations_pipeline_wise(
                     progress_span=0.20 / max(1, len(pipeline)),
                     amax_plan_by_scope={scope: amax_plan},
                     adaptive_token_scope=token_scope,
+                    action_sensitivity=action_sensitivity,
                 )
                 if step == "smooth" and scope_cfg.smooth_step_pmean_p is not None:
                     logger.info(

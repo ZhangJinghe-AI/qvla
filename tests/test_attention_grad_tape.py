@@ -25,6 +25,31 @@ class _FakePool:
     pass
 
 
+def test_release_inference_mode_indices_drops_cached_layouts():
+    from qvla.adapters.pi05.differentiable_forward import (
+        release_inference_mode_indices,
+    )
+
+    class Runner:
+        def __init__(self) -> None:
+            with torch.inference_mode():
+                self.write_indices_suffix_buf = torch.arange(4)
+
+    class Scheduler:
+        def __init__(self) -> None:
+            with torch.inference_mode():
+                self._layout_cache = {"k": torch.arange(3)}
+            self.expert_runner = Runner()
+
+    sched = Scheduler()
+    release_inference_mode_indices(sched)
+    assert sched._layout_cache == {}
+    assert torch.is_inference(sched.expert_runner.write_indices_suffix_buf) is False
+    buf = torch.zeros(4, 1, 2, 2)
+    idx = sched.expert_runner.write_indices_suffix_buf[:2]
+    buf[idx, 0] = torch.ones(2, 2, 2, requires_grad=True)
+
+
 def test_rows_for_pool_slots_round_trip():
     write_indices = torch.tensor([10, 11, 12], dtype=torch.int64)
     pool_slots = torch.tensor([11, 10], dtype=torch.int64)

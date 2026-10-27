@@ -128,30 +128,24 @@ def test_pairwise_rejects_a_single_action():
         analysis._pairwise_total_rmse(torch.zeros(1, 4, 7))
 
 
-def test_clip_kwargs_full_unmatched_channel_mad():
-    massive = analysis._matched_clip_kwargs("massive", 3)
-    assert massive["kind"] == "selective"
-    assert massive.get("normal_ref_l1") is not True
-    assert massive.get("normal_full_clip") is not True
-    assert massive["allow_empty"] is True
-    assert massive["target_step"] == 3
-    assert "bulk_seed" not in massive
-    normal = analysis._matched_clip_kwargs("normal", 3)
-    assert normal["kind"] == "random"
-    assert normal["normal_ref_l1"] is True
-    assert normal["normal_ref_mode"] == "channel_mad"
-    assert normal["normal_full_clip"] is True
-    assert normal["bulk_seed"] == 1000 + 3 * 17
-    all_steps = analysis._matched_clip_kwargs("normal", None)
+def test_clip_kwargs_massive_only():
+    kwargs = analysis._matched_clip_kwargs("massive", 3)
+    assert kwargs["kind"] == "selective"
+    assert kwargs["allow_empty"] is True
+    assert kwargs["target_step"] == 3
+    assert "mad_floor_both_clip" not in kwargs
+    assert "normal_ref_l1" not in kwargs
+    assert "normal_full_clip" not in kwargs
+    all_steps = analysis._matched_clip_kwargs("massive", None)
     assert all_steps["target_step"] is None
-    assert all_steps["bulk_seed"] == 1000
-    assert all_steps["normal_full_clip"] is True
+    with pytest.raises(ValueError, match="Unknown clip kind"):
+        analysis._matched_clip_kwargs("normal", 0)
 
 
 def test_run_all_accepts_allow_empty():
     sig = inspect.signature(all_exp._run_all).parameters
     assert "allow_empty" in sig
-    assert "normal_full_clip" in sig
+    assert "mad_floor_both_clip" in sig
 
 
 def test_summary_and_plot(tmp_path: Path):
@@ -179,16 +173,17 @@ def test_summary_and_plot(tmp_path: Path):
     ]
     clip_rows: list[analysis.ClipRow] = []
     for sample, noise in ((0, 2), (1, 0)):
-        for kind, scale in (("massive", 1.0), ("normal", 1.4)):
+        for kind, scale in (("massive", 1.0),):
             for step in (0, 1, None):
                 total = (0.03 if step == 0 else 0.09 if step == 1 else 0.12) * scale
                 clip_rows.append(_clip(sample, noise, kind, step, total))
     text = analysis._summary(medoids, noise_rows, clip_rows)
     assert "per-sample medoid" in text
-    assert "channel_mad full clip" in text
-    assert "No excess-L1 matching" in text
+    assert "massive only" in text
+    assert "No energy matching" in text
     assert "massive:" in text
-    assert "normal:" in text
+    assert "normal:" not in text
+    assert "both_mad_floor:" not in text
     assert "closest-to-mean" not in text
     assert "Pairwise total RMSE" not in text
     assert "step=  0" in text
@@ -196,6 +191,28 @@ def test_summary_and_plot(tmp_path: Path):
     png = tmp_path / "clip_vs_noise_band.png"
     analysis._plot(clip_rows, noise_rows, png, num_steps=2)
     assert png.is_file() and png.stat().st_size > 0
+
+
+def test_summary_ignores_normal_rows_when_only_massive_is_enabled():
+    medoids = [
+        analysis.MedoidChoice(sample=0, noise=2, index=2, mean_rmse_to_others=0.05),
+    ]
+    noise_rows = [
+        analysis.NoiseRow(0, 2, True, _metrics(0.0)),
+        analysis.NoiseRow(0, 0, False, _metrics(0.05)),
+        analysis.NoiseRow(0, 1, False, _metrics(0.07)),
+    ]
+    clip_rows = [
+        _clip(0, 2, "massive", step, 0.03)
+        for step in (0, 1, None)
+    ] + [
+        _clip(0, 2, "normal", step, 0.9)
+        for step in (0, 1, None)
+    ]
+    text = analysis._summary(medoids, noise_rows, clip_rows)
+    assert "massive:" in text
+    assert "normal:" not in text
+    assert analysis._present_kinds(clip_rows) == ("massive",)
 
 
 def test_replot_from_saved_csv(tmp_path: Path):
@@ -209,7 +226,7 @@ def test_replot_from_saved_csv(tmp_path: Path):
     ]
     clip_rows = [
         _clip(0, 2, kind, step, 0.03 if step == 0 else 0.12)
-        for kind in ("massive", "normal")
+        for kind in ("massive",)
         for step in (0, None)
     ]
     analysis._write_csv(
@@ -231,9 +248,34 @@ def test_replot_from_saved_csv(tmp_path: Path):
     assert (tmp_path / "clip_vs_noise_band.png").is_file()
     text = (tmp_path / "summary.txt").read_text(encoding="utf-8")
     assert "per-sample medoid" in text
-    assert "channel_mad full clip" in text
-    assert "No excess-L1 matching" in text
+    assert "massive only" in text
+    assert "No energy matching" in text
     assert "closest-to-mean" not in text
     loaded = analysis._load_clip_rows(tmp_path / "clip_by_step.csv")
-    assert {row.kind for row in loaded} == {"massive", "normal"}
+    assert {row.kind for row in loaded} == {"massive"}
     assert all(row.n_insufficient == 3 for row in loaded)
+
+
+def test_mad_floor_both_plan_clamps_massive_and_shoulder_to_same_floor():
+    values = torch.ones(32, 8)
+    values[2, 0] = 80.0
+    values[4:8, 0] = torch.tensor([7.0, 6.0, 5.0, 4.0])
+    plan = detail._mad_floor_both_plan(values, std_k=3.0, skip_first_token=False)
+    changed = detail._apply_outlier(values, plan.bounds, plan.over)
+    floor = float(plan.bounds[0].item())
+    assert bool(plan.over[2, 0].item())
+    assert abs(float(changed[2, 0].item()) - floor) < 1e-5
+    assert torch.equal(changed[:, 1:], values[:, 1:])
+    assert not bool((changed.abs()[plan.over] > plan.bounds.view(1, -1).expand_as(values)[plan.over] + 1e-5).any().item())
+
+
+def test_mad_floor_both_plan_skips_groot_state_token():
+    values = torch.ones(33, 8)
+    values[0, 0] = 400.0
+    values[2, 0] = 80.0
+    values[4:8, 0] = torch.tensor([7.0, 6.0, 5.0, 4.0])
+    plan = detail._mad_floor_both_plan(values, std_k=3.0, skip_first_token=True)
+    changed = detail._apply_outlier(values, plan.bounds, plan.over)
+    assert not bool(plan.over[0].any().item())
+    assert torch.equal(changed[0], values[0])
+

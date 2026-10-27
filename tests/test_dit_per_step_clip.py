@@ -19,7 +19,9 @@ from qvla.build.collector import (
 )
 from qvla.config import QVLAConfig, ScopeConfig
 from qvla.core.clip import (
+    channel_outlier_mean_std_amax,
     scheduled_outlier_std_k,
+    select_clip_by_output_energy,
     std_k_schedule_bounds,
     selective_channel_outlier_mean_std_amax,
 )
@@ -55,21 +57,27 @@ def test_qvla_config_dit_clip_requires_num_steps():
                 num_steps=1,
                 act_outlier_std_k=3.0,
                 act_outlier_selective_channels=True,
+                act_outlier_channel_select="mad",
                 act_outlier_fit_tokens="all",
             )
         )
 
 
-def test_qvla_config_dit_clip_requires_selective_mean_std():
-    with pytest.raises(ValueError, match="act_outlier_selective_channels"):
-        QVLAConfig(
-            dit=ScopeConfig(
-                pipeline=("clip",),
-                num_steps=10,
-                act_outlier_std_k=3.0,
-                act_outlier_fit_tokens="all",
-            )
+def test_qvla_config_dit_clip_accepts_all_channel_mean_std():
+    cfg = QVLAConfig(
+        dit=ScopeConfig(
+            pipeline=("clip",),
+            num_steps=10,
+            act_outlier_std_k=3.0,
+            act_outlier_fit_tokens="all",
         )
+    )
+    assert cfg.dit.clip_enabled
+    assert cfg.dit.act_outlier_selective_channels is False
+    assert cfg.dit.act_outlier_channel_select is None
+
+
+def test_qvla_config_dit_clip_rejects_kappa_and_non_dit_fit_tokens():
     with pytest.raises(ValueError, match="act_outlier_kappa"):
         QVLAConfig(
             dit=ScopeConfig(
@@ -86,6 +94,7 @@ def test_qvla_config_dit_clip_requires_selective_mean_std():
                 num_steps=10,
                 act_outlier_std_k=3.0,
                 act_outlier_selective_channels=True,
+                act_outlier_channel_select="mad",
                 act_outlier_fit_tokens="image_lang_pad",
             )
         )
@@ -112,6 +121,7 @@ def test_std_k_down_up_require_std_k_and_dit_steps():
             act_outlier_std_k=3.0,
             act_outlier_std_k_down=3.0,
             act_outlier_selective_channels=True,
+            act_outlier_channel_select="mad",
             act_outlier_fit_tokens="all",
         )
     with pytest.raises(ValueError, match="DiT-only"):
@@ -133,11 +143,40 @@ def test_qvla_config_dit_clip_accepts_selective_all_tokens():
             num_steps=10,
             act_outlier_std_k=3.0,
             act_outlier_selective_channels=True,
+            act_outlier_channel_select="mad",
             act_outlier_fit_tokens="all",
         )
     )
     assert cfg.dit.clip_enabled
     assert cfg.dit.num_steps == 10
+    assert cfg.dit.act_outlier_per_sample_max is False
+
+
+def test_qvla_config_dit_clip_accepts_per_sample_max_reduce():
+    cfg = QVLAConfig(
+        dit=ScopeConfig(
+            pipeline=("clip",),
+            num_steps=10,
+            act_outlier_std_k=3.0,
+            act_outlier_selective_channels=True,
+            act_outlier_channel_select="mad",
+            act_outlier_fit_tokens="all",
+            act_outlier_per_sample_max=True,
+        )
+    )
+    assert cfg.dit.act_outlier_per_sample_max is True
+
+
+def test_qvla_config_llm_per_sample_max_is_not_implemented():
+    with pytest.raises(NotImplementedError, match="not implemented"):
+        QVLAConfig(
+            llm=ScopeConfig(
+                pipeline=("clip",),
+                act_outlier_std_k=3.0,
+                act_outlier_fit_tokens="image_lang_pad",
+                act_outlier_per_sample_max=True,
+            )
+        )
 
 
 def test_qvla_config_dit_clip_accepts_skip_first():
@@ -148,6 +187,7 @@ def test_qvla_config_dit_clip_accepts_skip_first():
             num_steps=4,
             act_outlier_std_k=3.0,
             act_outlier_selective_channels=True,
+            act_outlier_channel_select="mad",
             act_outlier_fit_tokens="skip_first",
         )
     )
@@ -163,9 +203,28 @@ def test_qvla_config_pi05_rejects_skip_first():
                 num_steps=10,
                 act_outlier_std_k=3.0,
                 act_outlier_selective_channels=True,
+                act_outlier_channel_select="mad",
                 act_outlier_fit_tokens="skip_first",
             )
         )
+
+
+def test_per_step_all_channel_clip_is_independent():
+    plan = _adaptive_plan(outlier_std_k=3.0, outlier_selective_channels=False)
+    stats = LayerStats(in_features=7)
+    stats.init(7, num_steps=2, device="cpu", amax_plan=plan)
+    x0 = _selective_tokens(32, 7, spike=40.0)
+    x1 = _selective_tokens(32, 7, spike=200.0)
+    stats.update(x0, step=0)
+    stats.update(x1, step=1)
+    table = stats.act_channel_inner_amax()
+    assert table.shape == (2, 7)
+    expected0 = channel_outlier_mean_std_amax(x0.abs(), std_k=3.0)
+    expected1 = channel_outlier_mean_std_amax(x1.abs(), std_k=3.0)
+    torch.testing.assert_close(table[0], expected0)
+    torch.testing.assert_close(table[1], expected1)
+    selective0 = selective_channel_outlier_mean_std_amax(x0.abs(), std_k=3.0)
+    assert not torch.equal(table[0], selective0)
 
 
 def test_per_step_selective_clip_is_independent():
@@ -179,19 +238,112 @@ def test_per_step_selective_clip_is_independent():
     table = stats.act_channel_inner_amax()
     assert table.shape == (2, 7)
     expected0 = selective_channel_outlier_mean_std_amax(
-        x0.abs().to(torch.float16), std_k=3.0
+        x0.abs(), std_k=3.0
     )
     expected1 = selective_channel_outlier_mean_std_amax(
-        x1.abs().to(torch.float16), std_k=3.0
+        x1.abs(), std_k=3.0
     )
-    assert torch.equal(table[0], expected0)
-    assert torch.equal(table[1], expected1)
+    torch.testing.assert_close(table[0], expected0)
+    torch.testing.assert_close(table[1], expected1)
     assert not torch.equal(table[0], table[1])
     pooled = selective_channel_outlier_mean_std_amax(
-        torch.cat((x0, x1), dim=0).abs().to(torch.float16), std_k=3.0
+        torch.cat((x0, x1), dim=0).abs(), std_k=3.0
     )
     assert not torch.equal(table[0], pooled)
     assert not torch.equal(table[1], pooled)
+
+
+def test_per_step_all_channel_clip_max_across_samples():
+    plan = _adaptive_plan(
+        outlier_std_k=3.0,
+        outlier_selective_channels=False,
+        outlier_per_sample_max=True,
+    )
+    stats = LayerStats(in_features=7)
+    stats.init(7, num_steps=2, device="cpu", amax_plan=plan)
+    a0 = _selective_tokens(32, 7, spike=40.0)
+    a1 = _selective_tokens(32, 7, spike=200.0)
+    b0 = _selective_tokens(32, 7, spike=80.0)
+    stats.update(a0, step=0)
+    stats.update(a1, step=0)
+    stats.update(b0, step=1)
+    table = stats.act_channel_inner_amax()
+    expected0 = torch.maximum(
+        channel_outlier_mean_std_amax(a0.abs(), std_k=3.0),
+        channel_outlier_mean_std_amax(a1.abs(), std_k=3.0),
+    )
+    expected1 = channel_outlier_mean_std_amax(b0.abs(), std_k=3.0)
+    torch.testing.assert_close(table[0], expected0)
+    torch.testing.assert_close(table[1], expected1)
+
+
+def test_per_step_clip_max_across_samples():
+    plan = _adaptive_plan(
+        outlier_std_k=3.0,
+        outlier_selective_channels=True,
+        outlier_per_sample_max=True,
+    )
+    stats = LayerStats(in_features=7)
+    stats.init(7, num_steps=2, device="cpu", amax_plan=plan)
+    a0 = _selective_tokens(32, 7, spike=40.0)
+    a1 = _selective_tokens(32, 7, spike=200.0)
+    b0 = _selective_tokens(32, 7, spike=80.0)
+    stats.update(a0, step=0)
+    stats.update(a1, step=0)
+    stats.update(b0, step=1)
+    table = stats.act_channel_inner_amax()
+    expected0 = torch.maximum(
+        selective_channel_outlier_mean_std_amax(a0.abs(), std_k=3.0),
+        selective_channel_outlier_mean_std_amax(a1.abs(), std_k=3.0),
+    )
+    expected1 = selective_channel_outlier_mean_std_amax(b0.abs(), std_k=3.0)
+    torch.testing.assert_close(table[0], expected0)
+    torch.testing.assert_close(table[1], expected1)
+    pooled0 = selective_channel_outlier_mean_std_amax(
+        torch.cat((a0, a1), dim=0).abs(), std_k=3.0
+    )
+    assert not torch.equal(table[0], pooled0)
+
+
+def test_per_step_clip_pool_across_samples():
+    plan = _adaptive_plan(outlier_std_k=3.0, outlier_selective_channels=True)
+    stats = LayerStats(in_features=7)
+    stats.init(7, num_steps=2, device="cpu", amax_plan=plan)
+    a0 = _selective_tokens(32, 7, spike=40.0)
+    a1 = _selective_tokens(32, 7, spike=200.0)
+    b0 = _selective_tokens(32, 7, spike=80.0)
+    stats.update(a0, step=0)
+    stats.update(a1, step=0)
+    stats.update(b0, step=1)
+    table = stats.act_channel_inner_amax()
+    pooled0 = selective_channel_outlier_mean_std_amax(
+        torch.cat((a0, a1), dim=0).abs(), std_k=3.0
+    )
+    torch.testing.assert_close(table[0], pooled0)
+    torch.testing.assert_close(
+        table[1],
+        selective_channel_outlier_mean_std_amax(b0.abs(), std_k=3.0),
+    )
+    per_max = torch.maximum(
+        selective_channel_outlier_mean_std_amax(a0.abs(), std_k=3.0),
+        selective_channel_outlier_mean_std_amax(a1.abs(), std_k=3.0),
+    )
+    assert not torch.equal(table[0], per_max)
+
+
+def test_llm_selective_clip_still_pools_across_forwards():
+    plan = _adaptive_plan(outlier_std_k=3.0, outlier_selective_channels=True)
+    stats = LayerStats(in_features=7)
+    stats.init(7, num_steps=1, device="cpu", amax_plan=plan)
+    x0 = _selective_tokens(32, 7, spike=40.0)
+    x1 = _selective_tokens(32, 7, spike=200.0)
+    stats.update(x0, step=None)
+    stats.update(x1, step=None)
+    got = stats.act_channel_inner_amax()
+    pooled = selective_channel_outlier_mean_std_amax(
+        torch.cat((x0, x1), dim=0).abs(), std_k=3.0
+    )
+    torch.testing.assert_close(got, pooled)
 
 
 def test_scheduled_outlier_std_k_endpoints():
@@ -229,12 +381,12 @@ def test_per_step_std_k_down_up_around_3():
     ks = (2.5, 3.0, 3.5)
     for t, (x, k) in enumerate(zip(xs, ks)):
         expected = selective_channel_outlier_mean_std_amax(
-            x.abs().to(torch.float16), std_k=k
+            x.abs(), std_k=k
         )
-        assert torch.equal(table[t], expected)
+        torch.testing.assert_close(table[t], expected)
     unchanged = [
         selective_channel_outlier_mean_std_amax(
-            x.abs().to(torch.float16), std_k=2.5
+            x.abs(), std_k=2.5
         )
         for x in xs
     ]
@@ -276,9 +428,9 @@ def test_prefix_only_clip_is_1d():
     assert clip.ndim == 1
     assert clip.shape == (7,)
     expected = selective_channel_outlier_mean_std_amax(
-        x.abs().to(torch.float16), std_k=3.0
+        x.abs(), std_k=3.0
     )
-    assert torch.equal(clip, expected)
+    torch.testing.assert_close(clip, expected)
 
 
 def test_prefix_only_clip_ignores_std_k_down_up():
@@ -294,9 +446,9 @@ def test_prefix_only_clip_ignores_std_k_down_up():
     stats.update(x, step=None)
     clip = stats.act_channel_inner_amax()
     expected = selective_channel_outlier_mean_std_amax(
-        x.abs().to(torch.float16), std_k=3.0
+        x.abs(), std_k=3.0
     )
-    assert torch.equal(clip, expected)
+    torch.testing.assert_close(clip, expected)
 
 
 def test_per_step_skip_first_floors_by_token0():
@@ -320,16 +472,51 @@ def test_per_step_skip_first_floors_by_token0():
     table = stats.act_channel_inner_amax()
 
     def expected(x: torch.Tensor) -> torch.Tensor:
-        abs16 = x.abs().to(torch.float16)
+        abs16 = x.abs()
         a = selective_channel_outlier_mean_std_amax(abs16[1:], std_k=3.0)
         return torch.maximum(a, abs16[0].to(torch.float32))
 
-    assert torch.equal(table[0], expected(x0))
-    assert torch.equal(table[1], expected(x1))
+    torch.testing.assert_close(table[0], expected(x0))
+    torch.testing.assert_close(table[1], expected(x1))
     included = selective_channel_outlier_mean_std_amax(
-        x0.abs().to(torch.float16), std_k=3.0
+        x0.abs(), std_k=3.0
     )
     assert not torch.equal(table[0], included)
+
+
+def test_per_step_skip_first_max_across_samples():
+    plan = _adaptive_plan(
+        outlier_std_k=3.0,
+        outlier_selective_channels=True,
+        outlier_skip_first_token=True,
+        outlier_per_sample_max=True,
+    )
+    stats = LayerStats(in_features=7)
+    stats.init(7, num_steps=2, device="cpu", amax_plan=plan)
+
+    def with_state(spike: float, state_val: float) -> torch.Tensor:
+        x = _selective_tokens(16, 7, spike=spike)
+        state = torch.zeros(7)
+        state[3] = state_val
+        return torch.cat((state.unsqueeze(0), x), dim=0)
+
+    s0a = with_state(40.0, 400.0)
+    s0b = with_state(200.0, 10.0)
+    s1 = with_state(90.0, 250.0)
+    stats.update(s0a, step=0)
+    stats.update(s0b, step=0)
+    stats.update(s1, step=1)
+    table = stats.act_channel_inner_amax()
+
+    def expected(x: torch.Tensor) -> torch.Tensor:
+        abs16 = x.abs()
+        a = selective_channel_outlier_mean_std_amax(abs16[1:], std_k=3.0)
+        return torch.maximum(a, abs16[0].to(torch.float32))
+
+    torch.testing.assert_close(
+        table[0], torch.maximum(expected(s0a), expected(s0b))
+    )
+    torch.testing.assert_close(table[1], expected(s1))
 
 
 def test_prefix_skip_first_still_uses_all_tokens():
@@ -344,9 +531,9 @@ def test_prefix_skip_first_still_uses_all_tokens():
     stats.update(x, step=None)
     clip = stats.act_channel_inner_amax()
     expected = selective_channel_outlier_mean_std_amax(
-        x.abs().to(torch.float16), std_k=3.0
+        x.abs(), std_k=3.0
     )
-    assert torch.equal(clip, expected)
+    torch.testing.assert_close(clip, expected)
 
 
 def test_llm_num_steps_1_clip_stays_1d():
@@ -473,6 +660,7 @@ def test_pack_save_load_preserves_per_step_act_clip(tmp_path):
             num_steps=4,
             act_outlier_std_k=3.0,
             act_outlier_selective_channels=True,
+            act_outlier_channel_select="mad",
             act_outlier_fit_tokens="all",
         )
     )
@@ -484,3 +672,229 @@ def test_pack_save_load_preserves_per_step_act_clip(tmp_path):
     assert loaded.rotation.act_clip is not None
     assert loaded.rotation.act_clip.shape == (4, 32)
     assert torch.allclose(loaded.rotation.act_clip, table.to(torch.float32))
+
+
+def test_output_budget_refuses_mean_std_without_tail_pass():
+    stats = LayerStats(in_features=4)
+    stats.init(
+        4,
+        2,
+        "cpu",
+        amax_plan=_adaptive_plan(outlier_std_k=3.0, outlier_output_budget=1e-3),
+    )
+    with pytest.raises(RuntimeError, match="tail pass"):
+        stats.act_channel_inner_amax()
+
+
+def test_output_budget_tail_matches_output_energy_selector():
+    channels = 4
+    steps = 2
+    energy = torch.tensor([1.0, 10.0, 1.0, 100.0])
+    stats = LayerStats(in_features=channels)
+    stats.init(
+        channels,
+        steps,
+        "cpu",
+        amax_plan=_adaptive_plan(outlier_std_k=3.0, outlier_output_budget=1e-3),
+    )
+    stats._weight_col_energy = energy
+    batches = []
+    for step in range(steps):
+        x = torch.rand(32, channels) + 0.1
+        x[0, step] = 30.0
+        batches.append(x)
+        stats.update(x, step=step)
+    stats.arm_output_budget_tail()
+    for step, x in enumerate(batches):
+        stats.update(x, step=step)
+    stats.apply_output_budget()
+    table = stats.act_channel_inner_amax()
+
+    expected = []
+    for x in batches:
+        mean = x.mean(dim=0)
+        m2 = (x - mean).square().sum(dim=0)
+        n = x.shape[0]
+        amax = x.amax(dim=0)
+        candidate = torch.minimum(amax, mean + 3.0 * (m2 / n).clamp_min(0).sqrt())
+        tail_mse = (x - candidate).clamp_min(0).square().sum(dim=0) / n
+        ex2 = (m2 / n).clamp_min(0) + mean.square()
+        expected.append(
+            select_clip_by_output_energy(
+                amax,
+                candidate,
+                energy * ex2,
+                energy * tail_mse,
+                relative_budget=1e-3,
+            )
+        )
+    assert torch.allclose(table, torch.stack(expected))
+
+
+def _run_budget(stats: LayerStats, batches: list[torch.Tensor]) -> torch.Tensor:
+    for step, x in enumerate(batches):
+        stats.update(x, step=step)
+    stats.arm_output_budget_tail()
+    for step, x in enumerate(batches):
+        stats.update(x, step=step)
+    stats.apply_output_budget()
+    return stats.act_channel_inner_amax()
+
+
+def _budget_batches(channels: int, steps: int) -> list[torch.Tensor]:
+    generator = torch.Generator().manual_seed(0)
+    batches = []
+    for step in range(steps):
+        x = torch.rand(32, channels, generator=generator) + 0.1
+        x[0, step] = 30.0
+        batches.append(x)
+    return batches
+
+
+def test_action_sensitivity_replaces_weight_energy():
+    channels = 2
+    steps = 2
+    weight = torch.tensor([1.0, 100.0])
+    sens = torch.tensor([[100.0, 1.0], [100.0, 1.0]])
+    x = torch.ones(16, channels)
+    x[0] = 40.0
+    batches = [x, x.clone()]
+    stats = LayerStats(in_features=channels)
+    stats.init(
+        channels,
+        steps,
+        "cpu",
+        amax_plan=_adaptive_plan(
+            outlier_std_k=3.0,
+            outlier_output_budget=1e-3,
+            outlier_action_sensitivity=True,
+        ),
+    )
+    stats._weight_col_energy = weight
+    stats._action_sensitivity_by_step = sens
+    table = _run_budget(stats, batches)
+
+    mean = x.mean(dim=0)
+    m2 = (x - mean).square().sum(dim=0)
+    n = x.shape[0]
+    amax = x.amax(dim=0)
+    candidate = torch.minimum(amax, mean + 3.0 * (m2 / n).clamp_min(0).sqrt())
+    tail_mse = (x - candidate).clamp_min(0).square().sum(dim=0) / n
+    ex2 = (m2 / n).clamp_min(0) + mean.square()
+    expected = select_clip_by_output_energy(
+        amax,
+        candidate,
+        sens[0] * ex2,
+        sens[0] * tail_mse,
+        relative_budget=1e-3,
+    )
+    weight_only = select_clip_by_output_energy(
+        amax,
+        candidate,
+        weight * ex2,
+        weight * tail_mse,
+        relative_budget=1e-3,
+    )
+    assert torch.allclose(table, expected.expand(steps, -1))
+    assert not torch.allclose(expected, weight_only)
+
+
+def test_output_budget_ignores_action_sensitivity_when_flag_is_off():
+    channels = 4
+    steps = 2
+    weight = torch.tensor([1.0, 10.0, 1.0, 100.0])
+    batches = _budget_batches(channels, steps)
+    stats = LayerStats(in_features=channels)
+    stats.init(
+        channels,
+        steps,
+        "cpu",
+        amax_plan=_adaptive_plan(outlier_std_k=3.0, outlier_output_budget=1e-3),
+    )
+    stats._weight_col_energy = weight
+    stats._action_sensitivity_by_step = torch.ones(steps, channels)
+    table = _run_budget(stats, batches)
+    plain = LayerStats(in_features=channels)
+    plain.init(
+        channels,
+        steps,
+        "cpu",
+        amax_plan=_adaptive_plan(outlier_std_k=3.0, outlier_output_budget=1e-3),
+    )
+    plain._weight_col_energy = weight
+    assert torch.equal(table, _run_budget(plain, batches))
+
+
+def test_action_sensitivity_refuses_a_zero_step():
+    stats = LayerStats(in_features=2)
+    stats.init(
+        2,
+        2,
+        "cpu",
+        amax_plan=_adaptive_plan(
+            outlier_std_k=3.0,
+            outlier_output_budget=1e-3,
+            outlier_action_sensitivity=True,
+        ),
+    )
+    stats._action_sensitivity_by_step = torch.tensor([[1.0, 1.0], [0.0, 0.0]])
+    stats.update(torch.rand(8, 2) + 0.2, step=0)
+    stats.update(torch.rand(8, 2) + 0.2, step=1)
+    with pytest.raises(RuntimeError, match="all zero"):
+        stats.arm_output_budget_tail()
+
+
+def test_action_sensitivity_requires_output_budget():
+    with pytest.raises(ValueError, match="act_outlier_output_budget>0"):
+        ScopeConfig(
+            pipeline=("clip",),
+            act_outlier_std_k=3.0,
+            act_outlier_fit_tokens="all",
+            act_outlier_action_sensitivity=True,
+        )
+
+
+def test_input_grad_per_step_rejects_a_missing_step():
+    from qvla.build.fisher.driver import _input_grad_per_step
+    from qvla.build.fisher.result import LayerFisherResult
+
+    result = LayerFisherResult(name="dit.qkv", scope="dit", in_features=2)
+    result._step_accum[0] = torch.ones(2)
+    result._n_samples = 1
+    with pytest.raises(RuntimeError, match="steps"):
+        _input_grad_per_step({"dit.qkv": result}, num_steps=2)
+
+
+def test_median_amax_ratio_keeps_only_sparse_channels():
+    stats = LayerStats(in_features=2)
+    stats.init(
+        2,
+        1,
+        "cpu",
+        amax_plan=_adaptive_plan(outlier_std_k=3.0, outlier_median_amax_ratio=0.05),
+    )
+    values = torch.ones(21, 2)
+    values[:, 0] = 1
+    values[0, 0] = 100
+    values[:, 1] = 4
+    stats.update(values, step=None)
+    stats.arm_median_amax_ratio()
+    stats.update(values, step=None)
+    stats.finish_median_amax_ratio()
+    assert stats._median_ratio_selected.tolist() == [True, False]
+    clip = stats.act_channel_inner_amax()
+    assert float(clip[1]) == pytest.approx(4.0)
+    assert float(clip[0]) < 100.0
+
+
+def test_median_amax_ratio_refuses_to_fit_without_count_pass():
+    stats = LayerStats(in_features=2)
+    stats.init(
+        2,
+        1,
+        "cpu",
+        amax_plan=_adaptive_plan(outlier_std_k=3.0, outlier_median_amax_ratio=0.05),
+    )
+    stats.update(torch.rand(8, 2).abs() + 0.2, step=None)
+    with pytest.raises(RuntimeError, match="median/amax ratio"):
+        stats.act_channel_inner_amax()

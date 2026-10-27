@@ -369,6 +369,36 @@ def _channel_mad_threshold(values: torch.Tensor) -> torch.Tensor:
     return center + SELECTIVE_CHANNEL_MAD_K * MAD_NORMAL_SCALE * mad
 
 
+@dataclass(frozen=True)
+class MadFloorBothPlan:
+    bounds: torch.Tensor
+    over: torch.Tensor
+
+
+def _mad_floor_both_plan(
+    action_tokens: torch.Tensor,
+    *,
+    std_k: float,
+    skip_first_token: bool = False,
+) -> MadFloorBothPlan:
+    """Clamp MAD-selected |x| above the per-channel MAD floor to that floor.
+
+    Massive tips and normal/shoulder leftovers share the same target
+    ``median + 3×1.4826×MAD``. Unselected channels and values at or below
+    the floor are unchanged.
+    """
+    values, selected, _bounds, _massive = _outlier_over_and_bounds(
+        action_tokens, std_k, skip_first_token=skip_first_token
+    )
+    stat = values[1:] if skip_first_token else values
+    t_ref = _channel_mad_threshold(stat)
+    valid = torch.ones_like(values, dtype=torch.bool)
+    if skip_first_token:
+        valid[0] = False
+    over = valid & selected.view(1, -1) & (values > t_ref.view(1, -1))
+    return MadFloorBothPlan(bounds=t_ref, over=over)
+
+
 def _largest_prefix_mask(
     values: torch.Tensor,
     candidate: torch.Tensor,

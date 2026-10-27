@@ -153,6 +153,11 @@ def _scope_overrides(prefix: str, args: argparse.Namespace) -> dict:
         f"{prefix}_act_outlier_selective_channels": (
             "act_outlier_selective_channels"
         ),
+        f"{prefix}_act_outlier_channel_select": "act_outlier_channel_select",
+        f"{prefix}_act_outlier_per_sample_max": "act_outlier_per_sample_max",
+        f"{prefix}_act_outlier_output_budget": "act_outlier_output_budget",
+        f"{prefix}_act_outlier_action_sensitivity": "act_outlier_action_sensitivity",
+        f"{prefix}_act_outlier_median_amax_ratio": "act_outlier_median_amax_ratio",
         f"{prefix}_act_outlier_global": "act_outlier_global",
         f"{prefix}_include_regex": "include_regex",
         f"{prefix}_exclude_regex": "exclude_regex",
@@ -205,6 +210,8 @@ def build_config_from_args(args: argparse.Namespace) -> QVLAConfig:
         top["fisher_hutchinson_probes"] = args.fisher_hutchinson_probes
     if getattr(args, "fisher_batch_size", None) is not None:
         top["fisher_batch_size"] = args.fisher_batch_size
+    if getattr(args, "action_sensitivity_batch_size", None) is not None:
+        top["action_sensitivity_batch_size"] = args.action_sensitivity_batch_size
     if getattr(args, "build_seed", None) is not None:
         top["build_seed"] = args.build_seed
     if getattr(args, "calibration_noise_mode", None) is not None:
@@ -319,7 +326,8 @@ def _add_scope_args(
         help=(
             f"{help_prefix} weight number format: int (signed symmetric "
             "integer, default), fp (E2M1 micro-float), nvfp (NVFP4 "
-            "two-level scaling). fp/nvfp only support weight_bits=4."
+            "two-level scaling), mxfp (OCP MXFP4, group_size=32). "
+            "fp/nvfp/mxfp only support weight_bits=4."
         ),
     )
     g.add_argument(
@@ -330,8 +338,10 @@ def _add_scope_args(
         help=(
             f"{help_prefix} activation number format: int (signed symmetric "
             "integer, default), fp (E2M1 micro-float), nvfp (official NVFP4 "
-            "online two-level; requires act_scale_mode=dynamic). "
-            "fp/nvfp only support act_bits=4."
+            "two-level; dynamic online, or static/per_step offline with "
+            "per_block), mxfp (OCP MXFP4; dynamic per_block only, "
+            "group_size=32). "
+            "fp/nvfp/mxfp only support act_bits=4."
         ),
     )
     g.add_argument(
@@ -385,7 +395,8 @@ def _add_scope_args(
         dest=f"{prefix}_act_scale_granularity",
         help=(
             "Activation scale granularity for static / per_step: "
-            "per_token (default), per_channel, or per_block (dynamic; "
+            "per_token (default), per_channel, or per_block (dynamic "
+            "per-token blocks, or NVFP4 static token-shared blocks; "
             "block size comes from group_size)."
         ),
     )
@@ -554,8 +565,9 @@ def _add_scope_args(
             f"with --{prefix}-act-outlier-kappa > 0. Requires "
             f"--{prefix}-smooth-act-percentile=100 (default). "
             "DiT fits this independently at every denoise step "
-            "(requires --dit-act-outlier-selective-channels and "
-            "--dit-act-outlier-fit-tokens all|skip_first)."
+            "(requires --dit-act-outlier-fit-tokens all|skip_first). "
+            "Selective channels is optional; without it every channel "
+            "uses mean+k·std."
         ),
     )
     g.add_argument(
@@ -605,11 +617,82 @@ def _add_scope_args(
         dest=f"{prefix}_act_outlier_selective_channels",
         help=(
             f"{help_prefix} temporary old/new clip ablation switch. When enabled, "
-            "select channels whose hard amax exceeds "
-            "median+3*1.4826*MAD across channels, then apply the existing "
-            "mean+k*std threshold only to those channels. Requires "
+            "select outlier channels, then apply the existing "
+            "mean+k*std threshold only to those channels. The selector is "
+            f"--{prefix}-act-outlier-channel-select "
+            "(mad or mean_std; required, no default). Requires "
             f"--{prefix}-act-outlier-std-k>0; no fallback is used. "
-            "Required for DiT clip (per denoise step)."
+            "Optional for LLM and DiT. When off, mean+k*std applies "
+            "to every channel."
+        ),
+    )
+    g.add_argument(
+        f"--{prefix}-act-outlier-channel-select",
+        choices=("mad", "mean_std"),
+        default=None,
+        dest=f"{prefix}_act_outlier_channel_select",
+        help=(
+            f"{help_prefix} how to mark outlier channels before selective "
+            "mean+k*std clip. Required when selective channels is enabled. "
+            "'mad': median+3*1.4826*MAD of per-channel hard amax. "
+            "'mean_std': mean+3*std (population) of that same amax vector. "
+            "Omitting it is an error. Also requires "
+            f"--{prefix}-act-outlier-selective-channels. "
+            "mean_std does not fall back to mad."
+        ),
+    )
+    g.add_argument(
+        f"--{prefix}-act-outlier-per-sample-max",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        dest=f"{prefix}_act_outlier_per_sample_max",
+        help=(
+            f"{help_prefix} Combine calibration forwards into act_clip. "
+            "False (default) concatenates tip tokens then fits one "
+            "mean+k·std. True fits each forward then takes the per-channel "
+            "max. DiT supports both. LLM True is not implemented."
+        ),
+    )
+    g.add_argument(
+        f"--{prefix}-act-outlier-output-budget",
+        type=float,
+        default=None,
+        dest=f"{prefix}_act_outlier_output_budget",
+        help=(
+            f"{help_prefix} DiT only. Candidate clip is per-step mean+k*std. "
+            "A channel keeps it only while greedy predicted linear-output "
+            "energy stays within this fraction of the layer (e.g. 0.001). "
+            "Other channels keep hard amax. Requires std-k>0 and "
+            "fit-tokens=all. Rejects selective, global, per-sample-max, "
+            "kappa, and std-k-down/up. LLM must leave this unset."
+        ),
+    )
+    g.add_argument(
+        f"--{prefix}-act-outlier-action-sensitivity",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        dest=f"{prefix}_act_outlier_action_sensitivity",
+        help=(
+            f"{help_prefix} DiT output-budget only. Replace weight-column "
+            "energy with per-step action sensitivity g_c from input "
+            "gradients (8 Hutchinson probes, all action dimensions, the "
+            "same calibration samples and noises). Benefit stays "
+            "amax^2-tau^2. Requires output-budget and clip as the first "
+            "pipeline step. LLM must leave this unset."
+        ),
+    )
+    g.add_argument(
+        f"--{prefix}-act-outlier-median-amax-ratio",
+        type=float,
+        default=None,
+        dest=f"{prefix}_act_outlier_median_amax_ratio",
+        help=(
+            f"{help_prefix} LLM image tokens only. Keep mean+k*std only on "
+            "channels whose lower median satisfies median(|x|)/amax(|x|) "
+            "< this ratio (e.g. 0.05). Other channels keep hard amax. "
+            "Requires std-k>0 and fit-tokens=image. Rejects selective, "
+            "global, per-sample-max, kappa, and output-budget. DiT must "
+            "leave this unset."
         ),
     )
     g.add_argument(
@@ -745,6 +828,16 @@ def _add_config_args(parser: argparse.ArgumentParser) -> None:
             "Raises the engine max_batch_size to at least this value."
         ),
     )
+    fisher.add_argument(
+        "--action-sensitivity-batch-size",
+        type=int,
+        default=None,
+        dest="action_sensitivity_batch_size",
+        help=(
+            "Batch size for DiT action-sensitivity clip only (default: 8). "
+            "Must divide --num-samples. Calibration stays at batch size 1."
+        ),
+    )
     top.add_argument(
         "--build-seed",
         type=int,
@@ -757,12 +850,15 @@ def _add_config_args(parser: argparse.ArgumentParser) -> None:
     )
     top.add_argument(
         "--calibration-noise-mode",
-        choices=("per_sample", "global"),
+        choices=("per_sample", "global", "reproducible"),
         default=None,
         help=(
             "Calibration diffusion-noise policy: per_sample preserves the original "
-            "independent-noise behaviour; global matches model-server global mode "
-            "when build_seed equals inference_seed (default: per_sample)."
+            "independent-noise behaviour (a new run id every build); reproducible "
+            "uses the same per-sample draws but the run id is build_seed, so "
+            "rebuilds match; global matches model-server global mode when "
+            "build_seed equals inference_seed and requires K=1 "
+            "(default: reproducible)."
         ),
     )
     top.add_argument(
@@ -883,6 +979,14 @@ def run_build(args: argparse.Namespace) -> int:
     if args.fisher_batch_size is not None and args.fisher_batch_size < 1:
         raise ValueError(
             f"--fisher-batch-size must be >= 1, got {args.fisher_batch_size}."
+        )
+    if (
+        args.action_sensitivity_batch_size is not None
+        and args.action_sensitivity_batch_size < 1
+    ):
+        raise ValueError(
+            "--action-sensitivity-batch-size must be >= 1, "
+            f"got {args.action_sensitivity_batch_size}."
         )
     if (
         args.fisher_hutchinson_probes is not None

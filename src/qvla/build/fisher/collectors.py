@@ -39,6 +39,51 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def hutchinson_probe_signs(
+    sample_indices: list[int],
+    *,
+    noise_index: int,
+    probe_idx: int,
+    n_action_dims: int,
+    seed: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Per-sample Rademacher probes, independent of how samples are grouped.
+
+    Each ``(seed, sample, noise, probe)`` draws its own vector on ``device``,
+    so one batched backward uses the same probes as running those samples
+    alone. A dedicated generator keeps the draw off the global RNG.
+    """
+    if n_action_dims < 1:
+        raise ValueError(f"n_action_dims must be >= 1, got {n_action_dims}.")
+    if not sample_indices:
+        raise ValueError("sample_indices must be non-empty.")
+    rows: list[torch.Tensor] = []
+    for sample_index in sample_indices:
+        if sample_index < 0:
+            raise ValueError(f"sample_index must be >= 0, got {sample_index}.")
+        generator = torch.Generator(device=device)
+        generator.manual_seed(
+            int(seed) * 1_000_003**3
+            + (int(sample_index) + 1) * 1_000_003**2
+            + (int(noise_index) + 1) * 1_000_003
+            + int(probe_idx)
+            + 1
+        )
+        bits = torch.randint(
+            0,
+            2,
+            (n_action_dims,),
+            dtype=torch.int64,
+            device=device,
+            generator=generator,
+        )
+        rows.append(bits)
+    signs = torch.stack(rows, dim=0).to(dtype=dtype)
+    return signs.mul_(2).sub_(1)
+
+
 # --------------------------------------------------------------------------- #
 # Base class                                                                  #
 # --------------------------------------------------------------------------- #
@@ -168,6 +213,9 @@ class BaseFisherCollector:
         action_timestep: str = "all",
         method: FisherMethod = "exact",
         hutchinson_probes: int = 8,
+        sample_indices: list[int] | None = None,
+        noise_index: int = 0,
+        hutchinson_seed: int | None = None,
     ) -> None:
         """Run the backward estimator over ``actions`` and accumulate.
 
@@ -275,14 +323,37 @@ class BaseFisherCollector:
                 _accumulate_all(scale=1.0)
         else:
             # Hutchinson: E[(v^T J)^2] = diag(J^T J), v_i in {-1, +1}.
+            # A seeded call draws one vector per sample so batching matches
+            # the bs=1 probe sequence. The unseeded path keeps one shared
+            # vector, which is what existing Fisher callers use.
+            if hutchinson_seed is not None and (
+                sample_indices is None or len(sample_indices) != batch_size
+            ):
+                raise RuntimeError(
+                    "Seeded Hutchinson probes require one sample index per "
+                    f"batch row; got batch_size={batch_size}, "
+                    f"sample_indices={sample_indices}."
+                )
             for probe_idx in range(hutchinson_probes):
                 _clear_autograd_state()
-                signs = torch.randint(
-                    0, 2, (n_action_dims,),
-                    device=actions_flat.device, dtype=torch.int64,
-                ).to(actions_flat.dtype)
-                signs = signs.mul_(2.0).sub_(1.0)
-                grad_output = signs.unsqueeze(0).expand(batch_size, -1)
+                if hutchinson_seed is not None:
+                    assert sample_indices is not None
+                    grad_output = hutchinson_probe_signs(
+                        sample_indices,
+                        noise_index=noise_index,
+                        probe_idx=probe_idx,
+                        n_action_dims=n_action_dims,
+                        seed=int(hutchinson_seed),
+                        device=actions_flat.device,
+                        dtype=actions_flat.dtype,
+                    )
+                else:
+                    signs = torch.randint(
+                        0, 2, (n_action_dims,),
+                        device=actions_flat.device, dtype=torch.int64,
+                    ).to(actions_flat.dtype)
+                    signs = signs.mul_(2.0).sub_(1.0)
+                    grad_output = signs.unsqueeze(0).expand(batch_size, -1)
                 retain = probe_idx < hutchinson_probes - 1
                 actions_flat.backward(grad_output, retain_graph=retain)
                 _accumulate_all(scale=1.0 / hutchinson_probes)

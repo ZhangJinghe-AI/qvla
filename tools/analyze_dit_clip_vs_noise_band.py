@@ -1,27 +1,25 @@
 #!/usr/bin/env python
-r"""Compare per-step MAD+μ+3σ clip error to same-observation noise spread.
+r"""Compare per-step massive-only clip to same-observation noise spread.
 
 Phase 1 generates unclipped actions for several noises on each observation.
 The reference action for that observation is the **medoid**: the generated
 chunk with the smallest mean RMSE to the other noises. That is an actual
-model sample, so a later clip run can use the same noise. Using a medoid
-avoids a lucky/unlucky seed sitting on the edge of the cloud and inflating
-every distance.
+model sample, so a later clip run can use the same noise.
 
-The noise band is RMSE of the other noises to that medoid. Two unmatched
-clips then run on the medoid noise, all per-step DiT linears, one denoise
-step at a time (plus one all-steps run):
+The noise band is RMSE of the other noises to that medoid. Clip then runs
+on the medoid noise, all per-step DiT linears, one denoise step at a time
+(plus one all-steps run):
 
-* massive: MAD channels, clamp every |x| > μ+3σ to μ+3σ
-* normal: on those channels, clamp MAD-floor < |x| ≤ μ+3σ to the MAD-floor
-  (all-token median+3×1.4826×MAD, same formula as MAD channel selection).
-  Tokens above μ+3σ are left unchanged. No excess-L1 matching.
+* MAD-select channels
+* on those channels, clamp |x| > μ+3σ down to μ+3σ (massive tips only)
+* unselected channels and |x|≤μ+3σ are unchanged
 
-Clip RMSE is scored against the same medoid action.
+Clip RMSE is scored against the same medoid action. GR00T never clips the
+leading state token.
 
 Example:
 
-    CUDA_VISIBLE_DEVICES=4 uv run python \
+    CUDA_VISIBLE_DEVICES=5 uv run python \
       tools/analyze_dit_clip_vs_noise_band.py \
       --checkpoint /data/share/pi05_libero_finetuned_v044 \
       --calibration-data ../calibration_data/libero_goal_30_7_demo.npz \
@@ -58,7 +56,7 @@ PLOT_METRICS = (
     ("arm_local_rmse", "Arm local RMSE"),
     ("gripper_rmse", "Gripper RMSE"),
 )
-CLIP_KINDS = ("massive", "normal")
+CLIP_KINDS = ("massive",)
 CLIP_STYLE = {
     "massive": {
         "mean": "#1f4e79",
@@ -66,13 +64,6 @@ CLIP_STYLE = {
         "marker": "o",
         "all_marker": "D",
         "sample_marker": "x",
-    },
-    "normal": {
-        "mean": "#C44E52",
-        "per": "#E88B8E",
-        "marker": "s",
-        "all_marker": "P",
-        "sample_marker": "+",
     },
 }
 CLIP_CSV_FIELDS = [
@@ -317,11 +308,7 @@ def _clip_row(
 ) -> ClipRow:
     if kind not in CLIP_KINDS:
         raise ValueError(f"Unknown clip kind {kind!r}.")
-    removed = (
-        stats.mean_bulk_removed_l1_pct
-        if kind == "normal"
-        else stats.mean_removed_l1_pct
-    )
+    removed = stats.mean_removed_l1_pct
     return ClipRow(
         sample=int(sample),
         medoid_noise=int(medoid_noise),
@@ -348,21 +335,13 @@ def _present_kinds(rows: list[ClipRow]) -> tuple[str, ...]:
 
 
 def _matched_clip_kwargs(kind: str, step: int | None) -> dict:
-    if kind not in CLIP_KINDS:
+    if kind != "massive":
         raise ValueError(f"Unknown clip kind {kind!r}.")
-    kwargs: dict = {
-        "kind": "selective" if kind == "massive" else "random",
+    return {
+        "kind": "selective",
         "allow_empty": True,
         "target_step": step,
     }
-    if kind == "normal":
-        kwargs.update(
-            normal_ref_l1=True,
-            normal_ref_mode="channel_mad",
-            normal_full_clip=True,
-            bulk_seed=1000 if step is None else 1000 + int(step) * 17,
-        )
-    return kwargs
 
 
 def _run_clip_on_medoid(
@@ -523,11 +502,9 @@ def _summary(
         "Reference action: per-sample medoid (min mean RMSE to other noises).",
         "Noise band: other noises vs that medoid; clip error vs the same action.",
         (
-            "Clip pair: channel_mad full clip, unmatched energy. "
-            "massive = clamp |x| > μ+3σ to μ+3σ on MAD channels; "
-            "normal = clamp MAD-floor < |x| ≤ μ+3σ to MAD-floor "
-            "(all-token median+3×1.4826×MAD); massive tips stay on the "
-            "normal side. No excess-L1 matching."
+            "Clip: MAD-selected channels, clamp |x| > μ+3σ to μ+3σ "
+            "(massive only). Unselected channels and the rest of the "
+            "selected column stay. No energy matching."
         ),
         (
             f"Noise vs medoid total RMSE: n={total_band.n}  "
@@ -707,8 +684,8 @@ def _plot(
         axis.grid(alpha=0.25)
         axis.legend(fontsize=6.5, loc="upper left", ncol=2)
     fig.suptitle(
-        "Massive vs channel-MAD-band normal clip vs same-obs noise "
-        "(full clip, unmatched energy; ref = per-sample medoid)",
+        "Massive clip (|x|>μ+3σ → μ+3σ on MAD channels) vs same-obs noise "
+        "(ref = per-sample medoid)",
         fontsize=11,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -933,7 +910,7 @@ def main(argv: list[str] | None = None) -> int:
         f"horizon={runtime.action_horizon}, n_tokens={runtime.n_tokens}, "
         f"action_dim={runtime.action_dim}, std_k={args.outlier_std_k}, "
         f"skip_first_token={skip_first_token}, reference=per-sample medoid, "
-        f"clip=channel_mad full unmatched (massive+normal)"
+        f"clip=massive |x|>μ+3σ → μ+3σ"
     )
 
     chunks_by_sample: dict[int, torch.Tensor] = {}

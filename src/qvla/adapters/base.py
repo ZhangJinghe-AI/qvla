@@ -91,16 +91,13 @@ class ModelAdapter(ABC):
         batch: dict,
         *,
         token_scope: str,
-    ) -> torch.Tensor | None:
-        """Bool mask over packed prefix tokens for adaptive act-clip tip fit.
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+        """Bool tip mask for adaptive act-clip; optional ``(tip, rest)`` pair.
 
-        Tip-clip runs on ``True`` positions; the complement floors ``act_clip``
-        so those tokens are never clipped below their calib max.
-        ``token_scope='all'`` may return ``None`` (collector keeps every token)
-        or an all-True mask.
-
-        Default: ``all`` → ``None``; other scopes raise — override in adapters
-        that know image/lang layout (e.g. pi0.5).
+        Tip-clip runs on ``True`` (or ``tip``) positions. Rest floors
+        ``act_clip``: the complement of a single mask, or ``rest`` when a
+        pair is returned so ignored tokens (pi0.5 lang pad under ``image``)
+        enter neither. ``token_scope='all'`` may return ``None``.
         """
         del batch
         if token_scope == "all":
@@ -143,6 +140,19 @@ class ModelAdapter(ABC):
     def engine(self):
         """Underlying inference engine, or ``None`` before :meth:`build_model`."""
         return getattr(self, "_engine", None)
+
+    @contextmanager
+    def engine_batch_size(self, max_batch_size: int):
+        """Run the body with the engine sized for ``max_batch_size``.
+
+        The default refuses. Adapters that can drop the scheduler and build
+        another one on the same weights override this.
+        """
+        raise RuntimeError(
+            f"{type(self).__name__} cannot resize its engine to "
+            f"max_batch_size={max_batch_size}."
+        )
+        yield
 
     @contextmanager
     def fisher_forward_context(
