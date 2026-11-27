@@ -2,29 +2,29 @@
 export HF_ENDPOINT=https://hf-mirror.com
 CUDA_VISIBLE_DEVICES=5 uv run python scripts/build_pack.py build \
     --model pi05 \
-    --checkpoint /data/share/pi05_libero_finetuned_v044 \
+    --checkpoint /data/share/pi0.5_robotwin2/.phyai_lerobot_cache \
     --device cuda \
     --params-dtype bfloat16 \
     --build-seed 0 \
     --calibration-source file \
-    --calibration-data ../calibration_data/pi05_libero_rollout_ns120_s7_c50_j2_e10_v2.npz \
+    --calibration-data ../calibration_data/pi05_robotwin_rollout_ns16_s7_c32_j2_e10_v2.npz \
     --calibration-noise-mode reproducible \
-    --num-samples 120 \
+    --num-samples 16 \
     --noise-ensemble-k 1 \
-    --llm-weight-format int \
-    --llm-act-format int \
-    --dit-weight-format int \
-    --dit-act-format int \
+    --llm-weight-format nvfp \
+    --llm-act-format nvfp \
+    --dit-weight-format nvfp \
+    --dit-act-format nvfp \
     --llm-weight-bits 4 \
     --llm-act-bits 4 \
     --dit-weight-bits 4 \
     --dit-act-bits 4 \
     --llm-act-scale-mode dynamic \
     --llm-act-scale-granularity per_block \
-    --llm-group-size 32 \
+    --llm-group-size 16 \
     --dit-act-scale-mode dynamic \
     --dit-act-scale-granularity per_block \
-    --dit-group-size 32 \
+    --dit-group-size 16 \
     --llm-quant gptq \
     --llm-gptq-block-size 128 \
     --dit-quant gptq \
@@ -39,4 +39,4 @@ CUDA_VISIBLE_DEVICES=5 uv run python scripts/build_pack.py build \
     --dit-act-outlier-output-budget 0.001 \
     --dit-act-outlier-action-sensitivity \
     --action-sensitivity-batch-size 4 \
-    --output /data/share/qvla-packs-v1/pi05_libero-chunksize50-seed0-W4A4_llm_dit_intxint-ns120-k1-llm_pipeline_clip-clip_mean_3std_image_mask_median_amax_005-dit_pipeline_clip-clip_mean_3std_all_output_budget_1e3_gc_b4-llm_act_dynamic-dit_act_dynamic-test1.pt
+    --output /data/share/qvla-packs-v1/pi05_robotwin-c32-s0-W4A4_nvfpxnvfp-cal_rollout_v2-ns16-k1-llm_pipeline_clip-clip_mean_3std_image_mask_median_amax_005-dit_pipeline_clip-clip_mean_3std_all_output_budget_1e3_gc_b4-test1.pt

@@ -78,9 +78,10 @@ class LayerPack:
     # Activation quant config (mode + table). Static/per-step modes require a
     # table; dynamic mode computes scales online.
     act_bits: int
-    act_scale_mode: str            # "per_step" | "static" | "dynamic"
+    act_scale_mode: str            # "per_step" | "static" | "static_global" | "dynamic"
     act_scale_table: torch.Tensor | None  # per_channel: (in_features,) or (num_steps, in_features);
                                           # per_token: (num_tokens,) or (num_steps, num_tokens);
+                                          # nvfp static_global: (1,);
                                           # nvfp static per_block: (in_features/group_size,);
                                           # nvfp per_step per_block: (num_steps, in_features/group_size)
                                           # mxfp: None (dynamic only)
@@ -101,6 +102,8 @@ class LayerPack:
     weight_scale_2: torch.Tensor | None = None
     # Activation number format: "int", "fp" (E2M1), "nvfp" (NVFP4), "mxfp" (MXFP4).
     act_format: str = "int"
+    # MXFP4 UE8M0 scale formula: "ocp" ([4,8)) or "e2m1_max" ((3,6]).
+    mxfp4_scale_mode: str = "ocp"
 
     def state_dict(self) -> dict:
         return {
@@ -122,6 +125,7 @@ class LayerPack:
             "rotation": self.rotation.state_dict(),
             "act_bits": self.act_bits,
             "act_format": self.act_format,
+            "mxfp4_scale_mode": self.mxfp4_scale_mode,
             "act_scale_mode": self.act_scale_mode,
             "act_scale_granularity": self.act_scale_granularity,
             "act_scale_table": (
@@ -160,6 +164,7 @@ class LayerPack:
             rotation=Transform.from_state_dict(sd["rotation"]),
             act_bits=int(sd["act_bits"]),
             act_format=sd.get("act_format", "int"),
+            mxfp4_scale_mode=sd.get("mxfp4_scale_mode", "ocp"),
             act_scale_mode=sd["act_scale_mode"],
             act_scale_granularity=sd.get("act_scale_granularity", "per_channel"),
             act_scale_table=sd.get("act_scale_table"),

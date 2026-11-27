@@ -24,7 +24,12 @@ _PKG_SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_PKG_SRC) not in sys.path:
     sys.path.insert(0, str(_PKG_SRC))
 
-from qvla.core.smooth_fit import fit_smooth_scale
+from qvla.core.smooth_fit import (
+    fit_smooth_scale,
+    refine_smooth_scale_mxfp4,
+    refine_smooth_scale_mxfp4_block,
+)
+from qvla.core.quantize import FP4_E2M1_MAX, _mxfp4_scale_from_amax
 from qvla.config import QVLAConfig, ScopeConfig
 from qvla.core.clip import (
     channel_outlier_mean_std_amax,
@@ -78,6 +83,169 @@ def test_fit_smooth_scale_alpha_extremes():
         layer_name="a1", weight=W, act_channel_amax=a, alpha=1.0
     )
     assert torch.allclose(s1, a.clamp_min(1e-5), rtol=1e-4)
+
+
+def test_fit_smooth_scale_mxfp4_refine_default_unchanged():
+    """mxfp4_refine=False must keep classic SmoothQuant bit-identical."""
+    torch.manual_seed(0)
+    W = torch.randn(8, 64)
+    a = torch.rand(64) + 0.1
+    s_base = fit_smooth_scale(
+        layer_name="base", weight=W, act_channel_amax=a, alpha=0.5
+    )
+    s_flag_off = fit_smooth_scale(
+        layer_name="off",
+        weight=W,
+        act_channel_amax=a,
+        alpha=0.5,
+        mxfp4_refine=False,
+    )
+    assert torch.equal(s_base, s_flag_off)
+
+
+def test_refine_smooth_scale_mxfp4_moves_topk_toward_six():
+    """Top-3 channels in a block with peak near 8 should retune to n≈6."""
+    K = 32
+    # s0=1, so v=a. Put three channels just below 8; rest small.
+    a = torch.full((K,), 0.5)
+    a[0] = 7.9
+    a[1] = 7.5
+    a[2] = 7.2
+    s0 = torch.ones(K)
+    s = refine_smooth_scale_mxfp4(
+        layer_name="mx",
+        smooth_scale=s0,
+        act_channel_amax=a,
+        top_k=3,
+    )
+    v = a / s
+    n = v / _mxfp4_scale_from_amax(v, mode="ocp")
+    assert torch.allclose(n[:3], torch.full((3,), FP4_E2M1_MAX), rtol=1e-5)
+    # Non-top channels unchanged.
+    assert torch.equal(s[3:], s0[3:])
+
+
+def test_refine_smooth_scale_mxfp4_respects_e2m1_max_scale_mode():
+    """Refine n must use the same UE8M0 mode as quantize."""
+    K = 32
+    a = torch.full((K,), 0.5)
+    a[0] = 7.9
+    a[1] = 7.5
+    a[2] = 7.2
+    s0 = torch.ones(K)
+    s_ocp = refine_smooth_scale_mxfp4(
+        layer_name="ocp",
+        smooth_scale=s0,
+        act_channel_amax=a,
+        top_k=3,
+        scale_mode="ocp",
+    )
+    s_e2 = refine_smooth_scale_mxfp4(
+        layer_name="e2",
+        smooth_scale=s0,
+        act_channel_amax=a,
+        top_k=3,
+        scale_mode="e2m1_max",
+    )
+    assert not torch.equal(s_ocp[:3], s_e2[:3])
+    v = a / s_e2
+    n = v / _mxfp4_scale_from_amax(v, mode="e2m1_max")
+    assert torch.allclose(n[:3], torch.full((3,), FP4_E2M1_MAX), rtol=1e-5)
+
+
+def test_fit_smooth_scale_mxfp4_refine_via_flag():
+    torch.manual_seed(1)
+    W = torch.ones(4, 32)
+    a = torch.full((32,), 0.5)
+    a[0] = 7.9
+    s = fit_smooth_scale(
+        layer_name="mx",
+        weight=W,
+        act_channel_amax=a,
+        alpha=1.0,  # s0 = a (with epsilon floor)
+        mxfp4_refine=True,
+    )
+    # alpha=1 → s0≈a, so v≈1 initially; refine still runs on top-k of v.
+    assert s.shape == (32,)
+    assert torch.isfinite(s).all()
+
+
+def test_scope_config_smooth_mxfp4_refine_requires_mxfp():
+    with pytest.raises(ValueError, match="act_format"):
+        ScopeConfig(
+            include_regex=".*",
+            pipeline=("smooth",),
+            act_format="int",
+            smooth_mxfp4_refine=True,
+        )
+
+
+def test_scope_config_mxfp4_refine_modes_mutually_exclusive():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ScopeConfig(
+            include_regex=".*",
+            pipeline=("smooth",),
+            act_format="mxfp",
+            weight_format="mxfp",
+            group_size=32,
+            act_scale_mode="dynamic",
+            act_scale_granularity="per_block",
+            smooth_mxfp4_refine=True,
+            smooth_mxfp4_block_refine=True,
+        )
+
+
+def test_refine_smooth_scale_mxfp4_block_moves_block_max_toward_six():
+    """Shared γ on near-max channels; 4th-place near max also gets moved."""
+    K = 32
+    a = torch.full((K,), 0.5)
+    # Four channels near 8; channel refine top-3 would leave the 4th at ~7.6.
+    a[0] = 7.9
+    a[1] = 7.8
+    a[2] = 7.7
+    a[3] = 7.6
+    s0 = torch.ones(K)
+    s = refine_smooth_scale_mxfp4_block(
+        layer_name="blk",
+        smooth_scale=s0,
+        act_channel_amax=a,
+        near_ratio=0.9,
+    )
+    v = a / s
+    M = float(v.max().item())
+    n = M / float(_mxfp4_scale_from_amax(torch.tensor([M])).item())
+    assert abs(n - FP4_E2M1_MAX) < 0.35
+    # Near-max quartet should all move; tiny channels stay.
+    assert not torch.equal(s[:4], s0[:4])
+    assert torch.equal(s[4:], s0[4:])
+
+
+def test_fit_smooth_scale_mxfp4_block_refine_via_flag():
+    W = torch.ones(4, 32)
+    a = torch.full((32,), 0.5)
+    a[0] = 7.9
+    a[1] = 7.6
+    s = fit_smooth_scale(
+        layer_name="blk",
+        weight=W,
+        act_channel_amax=a,
+        alpha=1.0,
+        mxfp4_block_refine=True,
+    )
+    assert s.shape == (32,)
+    assert torch.isfinite(s).all()
+
+
+def test_fit_smooth_scale_rejects_both_mxfp4_refine_flags():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        fit_smooth_scale(
+            layer_name="x",
+            weight=torch.ones(2, 32),
+            act_channel_amax=torch.ones(32),
+            alpha=0.5,
+            mxfp4_refine=True,
+            mxfp4_block_refine=True,
+        )
 
 
 def test_fit_smooth_scale_fisher_beta_requires_fisher():

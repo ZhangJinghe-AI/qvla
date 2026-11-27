@@ -58,6 +58,8 @@ class PI05AdapterConfig:
     norm_backend: str = "phyai-kernel"
     calibration_source: CalibrationSource = "synthetic"
     calibration_data_path: Path | None = None
+    # Optional prompt-set name under qvla.calibration.prompt_sets (e.g. calvin_abc_d).
+    calibration_prompts: str | None = None
     seed: int = 0
     image_size: int = 224
     num_real_cameras: int = 2

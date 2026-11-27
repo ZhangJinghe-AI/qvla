@@ -1,34 +1,42 @@
-# Plain NVFP4×NVFP4 W4A4 baseline: no clip / smooth / rotation.
+# NVFP4×NVFP4 W4A4: act_scale_mode=dynamic; pipeline=clip (knobs from build.sh). No smooth / rotation.
 export HF_ENDPOINT=https://hf-mirror.com
-CUDA_VISIBLE_DEVICES=5 uv run python scripts/build_pack.py build \
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/build_pack.py build \
     --model pi05 \
-    --checkpoint /data/share/pi05_libero_finetuned_v044 \
+    --checkpoint /data/share/pi05_robocasa \
     --device cuda \
     --params-dtype bfloat16 \
-    --build-seed 0 \
+    --build-seed 100 \
     --calibration-source file \
-    --calibration-data ../calibration_data/pi05_libero_rollout_ns120_s7_c50_j2_e10_v2.npz \
+    --calibration-data ../calibration_data/pi05_robocasa_rollout_ns300_s7_c50_j2_e10_prompt_v3.npz \
     --calibration-noise-mode reproducible \
-    --num-samples 120 \
+    --num-samples 300 \
     --noise-ensemble-k 1 \
-    --llm-weight-format mxfp \
-    --llm-act-format mxfp \
-    --dit-weight-format mxfp \
-    --dit-act-format mxfp \
+    --llm-weight-format nvfp \
+    --llm-act-format nvfp \
+    --dit-weight-format nvfp \
+    --dit-act-format nvfp \
     --llm-weight-bits 4 \
     --llm-act-bits 4 \
     --dit-weight-bits 4 \
     --dit-act-bits 4 \
     --llm-act-scale-mode dynamic \
     --llm-act-scale-granularity per_block \
-    --llm-group-size 32 \
+    --llm-group-size 16 \
     --dit-act-scale-mode dynamic \
     --dit-act-scale-granularity per_block \
-    --dit-group-size 32 \
+    --dit-group-size 16 \
     --llm-quant gptq \
     --llm-gptq-block-size 128 \
     --dit-quant gptq \
     --dit-gptq-block-size 128 \
-    --llm-pipeline none \
-    --dit-pipeline none \
-    --output /data/share/qvla-packs-v1/pi05_libero-chunksize50-seed0-reproducible_noise-W4A4_llm_dit_mxfpxmxfp-cal_rollout_v2-ns120-k1-llm_pipeline_none-llm_act_dynamic-dit_pipeline_none-dit_act_dynamic-test1.pt
+    --llm-pipeline clip \
+    --llm-act-outlier-std-k 3 \
+    --llm-act-outlier-fit-tokens image \
+    --llm-act-outlier-median-amax-ratio 0.05 \
+    --dit-pipeline clip \
+    --dit-act-outlier-std-k 3 \
+    --dit-act-outlier-fit-tokens all \
+    --dit-act-outlier-output-budget 0.001 \
+    --dit-act-outlier-action-sensitivity \
+    --action-sensitivity-batch-size 4 \
+    --output /data/share/qvla-packs-v1/pi05_robocasa-chunksize50-seed100-reproducible_noise-W4A4_llm_dit_nvfpxnvfp-cal_rollout_prompt_v3-ns300-k1-llm_pipeline_clip-clip_mean_3std_image_mask_median_amax_005-dit_pipeline_clip-clip_mean_3std_all_output_budget_1e3_gc_b4-test1.pt

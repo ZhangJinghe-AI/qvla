@@ -16,10 +16,10 @@ Design choices kept deliberately narrow:
 * `pipeline` — comma-ordered input transforms from
   :data:`qvla.core.pipeline.ALLOWED_PIPELINES` (``clip``, ``smooth``,
   ``perm``, ``svd``, ``hadamard``, ``random_hadamard``; empty = none).
-* `act_scale_mode` ∈ {"per_step", "static", "dynamic"} — DiT may use any;
-  LLM must be ``dynamic`` except NVFP4 ``static`` (token-shared block-16
-  scales). NVFP4 DiT may use ``per_step`` (one block-16 table per denoise
-  step). ``per_step`` also requires ``num_steps > 1``.
+* `act_scale_mode` ∈ {"per_step", "static", "static_global", "dynamic"} —
+  ``static_global`` calibrates one NVFP4 global scale while keeping runtime
+  block-16 scales dynamic. DiT may use any mode; LLM allows ``dynamic`` and
+  NVFP4 ``static`` / ``static_global``. ``per_step`` requires ``num_steps > 1``.
 * `act_scale_granularity` ∈ {"per_channel", "per_token", "per_block"} —
   for static / per_step (default ``per_token``). Dynamic ``per_block`` uses
   ``group_size`` as the per-token activation block size. NVFP4 ``static`` /
@@ -36,7 +36,8 @@ from typing import Literal
 
 WeightQuantizer = Literal["gptq", "rtn", "rtn_residual"]
 QuantFormat = Literal["int", "fp", "nvfp", "mxfp"]
-ActScaleMode = Literal["per_step", "static", "dynamic"]
+Mxfp4ScaleMode = Literal["ocp", "e2m1_max"]
+ActScaleMode = Literal["per_step", "static", "static_global", "dynamic"]
 ActScaleGranularity = Literal["per_channel", "per_token", "per_block"]
 ActPercentileMode = Literal["inner", "cross"]
 StepAggregation = Literal[
@@ -127,6 +128,11 @@ class ScopeConfig:
     # "nvfp" (NVFP4 two-level; dynamic / static / per_step), or
     # "mxfp" (OCP MXFP4; dynamic per-block only).
     act_format: QuantFormat = "int"
+    # MXFP4 UE8M0 block-scale formula for weight + dynamic act quant:
+    # ``ocp`` → amax/s ∈ [4, 8) (default, original); ``e2m1_max`` →
+    # ``2^ceil(log2(amax/6))`` so amax/s ∈ (3, 6] before E2M1.
+    # Only consumed when weight/act format is ``mxfp``.
+    mxfp4_scale_mode: Mxfp4ScaleMode = "ocp"
     act_scale_mode: ActScaleMode = "dynamic"
     act_scale_granularity: ActScaleGranularity = "per_token"
     act_percentile: float = 100.0  # for static / per-step; 100 = hard max (no trim)
@@ -190,6 +196,15 @@ class ScopeConfig:
     # is cached and reused every denoise step, so its per-step table is
     # that absmax repeated; the p-mean equals the cached value.
     smooth_step_pmean_p: float | None = None
+    # After classic SmoothQuant, retune the top-3 ``a_j/s_j`` channels in
+    # each MXFP4 block so their UE8M0-normalized peak prefers E2M1 max 6
+    # over the waste region near 8. Requires ``smooth`` in pipeline and
+    # ``act_format='mxfp'``. Default off — existing packs unchanged.
+    smooth_mxfp4_refine: bool = False
+    # Block-max variant: shared γ on near-max channels, picked by MX QDQ
+    # MSE. Mutually exclusive with ``smooth_mxfp4_refine``. Same smooth +
+    # mxfp requirements. Default off.
+    smooth_mxfp4_block_refine: bool = False
     # Adaptive tip-clip method A: κ × P_β. ``0`` disables this method.
     # ``>0`` (e.g. ``2``): ``a_j = min(max_j, κ · P_β(|x|))`` with
     # ``β = act_outlier_bulk_percentile``. Requires ``clip`` in pipeline.
@@ -290,6 +305,33 @@ class ScopeConfig:
                     "smooth_step_pmean_p requires smooth_act_percentile==100 "
                     "(hard per-step absmax); got "
                     f"{self.smooth_act_percentile}."
+                )
+        if self.smooth_mxfp4_refine and self.smooth_mxfp4_block_refine:
+            raise ValueError(
+                "smooth_mxfp4_refine and smooth_mxfp4_block_refine are "
+                "mutually exclusive."
+            )
+        if self.smooth_mxfp4_refine:
+            if "smooth" not in self.pipeline:
+                raise ValueError(
+                    "smooth_mxfp4_refine requires 'smooth' in pipeline "
+                    f"(got pipeline={self.pipeline!r})."
+                )
+            if self.act_format != "mxfp":
+                raise ValueError(
+                    "smooth_mxfp4_refine requires act_format='mxfp', "
+                    f"got {self.act_format!r}."
+                )
+        if self.smooth_mxfp4_block_refine:
+            if "smooth" not in self.pipeline:
+                raise ValueError(
+                    "smooth_mxfp4_block_refine requires 'smooth' in pipeline "
+                    f"(got pipeline={self.pipeline!r})."
+                )
+            if self.act_format != "mxfp":
+                raise ValueError(
+                    "smooth_mxfp4_block_refine requires act_format='mxfp', "
+                    f"got {self.act_format!r}."
                 )
         if float(self.act_outlier_kappa) < 0.0:
             raise ValueError(
@@ -481,9 +523,15 @@ class ScopeConfig:
                     "act_outlier_std_k - act_outlier_std_k_down must be > 0; "
                     f"got std_k={std_k}, down={std_k_down}."
                 )
-        if self.act_scale_mode not in ("per_step", "static", "dynamic"):
+        if self.act_scale_mode not in (
+            "per_step",
+            "static",
+            "static_global",
+            "dynamic",
+        ):
             raise ValueError(
-                "act_scale_mode must be 'per_step', 'static', or 'dynamic', "
+                "act_scale_mode must be 'per_step', 'static', "
+                "'static_global', or 'dynamic', "
                 f"got {self.act_scale_mode!r}."
             )
         if self.act_scale_mode == "per_step" and self.num_steps <= 1:
@@ -521,12 +569,17 @@ class ScopeConfig:
                 f"act_format={self.act_format!r} only supports "
                 f"act_bits=4, got {self.act_bits}."
             )
+        if self.act_scale_mode == "static_global" and self.act_format != "nvfp":
+            raise ValueError(
+                "act_scale_mode='static_global' requires act_format='nvfp', "
+                f"got {self.act_format!r}."
+            )
         if self.act_scale_granularity not in ("per_channel", "per_token", "per_block"):
             raise ValueError(
                 "act_scale_granularity must be 'per_channel', 'per_token', "
                 f"or 'per_block', got {self.act_scale_granularity!r}."
             )
-        # Per-block: dynamic (all formats), or NVFP4 static / per_step.
+        # Per-block: dynamic (all formats), or NVFP4 offline-scale modes.
         if self.act_scale_granularity == "per_block":
             if self.act_scale_mode == "dynamic":
                 if self.group_size <= 0:
@@ -536,21 +589,28 @@ class ScopeConfig:
                     )
             elif not (
                 self.act_format == "nvfp"
-                and self.act_scale_mode in ("static", "per_step")
+                and self.act_scale_mode in ("static", "static_global", "per_step")
             ):
                 raise ValueError(
                     "act_scale_granularity='per_block' requires "
                     "act_scale_mode='dynamic', or act_format='nvfp' with "
-                    "act_scale_mode in {'static','per_step'}; "
+                    "act_scale_mode in {'static','static_global','per_step'}; "
                     f"got mode={self.act_scale_mode!r}, format={self.act_format!r}."
                 )
 
-        # NVFP4: dynamic online, or offline static / per_step (token-shared block-16).
+        # NVFP4: dynamic online, calibrated global + dynamic block, or fully
+        # offline static / per_step effective block scales.
         if self.act_format == "nvfp":
-            if self.act_scale_mode not in ("dynamic", "static", "per_step"):
+            if self.act_scale_mode not in (
+                "dynamic",
+                "static",
+                "static_global",
+                "per_step",
+            ):
                 raise ValueError(
                     "act_format='nvfp' only supports act_scale_mode "
-                    f"'dynamic', 'static', or 'per_step'; got {self.act_scale_mode!r}."
+                    "'dynamic', 'static', 'static_global', or 'per_step'; "
+                    f"got {self.act_scale_mode!r}."
                 )
             if self.act_scale_granularity != "per_block":
                 raise ValueError(
@@ -580,6 +640,11 @@ class ScopeConfig:
                     "act_format='mxfp' requires group_size=32, "
                     f"got {self.group_size}."
                 )
+        if self.mxfp4_scale_mode not in ("ocp", "e2m1_max"):
+            raise ValueError(
+                "mxfp4_scale_mode must be 'ocp' or 'e2m1_max', "
+                f"got {self.mxfp4_scale_mode!r}."
+            )
 
     @property
     def smooth_enabled(self) -> bool:
@@ -662,14 +727,14 @@ class QVLAConfig:
         llm = self.llm
         llm_nvfp_static = (
             llm.act_format == "nvfp"
-            and llm.act_scale_mode == "static"
+            and llm.act_scale_mode in ("static", "static_global")
             and llm.act_scale_granularity == "per_block"
         )
         if llm.act_scale_mode != "dynamic" and not llm_nvfp_static:
             raise ValueError(
                 "LLM act_scale_mode must be 'dynamic', or NVFP4 "
-                "'static' with per_block group_size=16 (token-shared "
-                f"block scales); got mode={llm.act_scale_mode!r}, "
+                "'static'/'static_global' with per_block group_size=16; "
+                f"got mode={llm.act_scale_mode!r}, "
                 f"format={llm.act_format!r}, "
                 f"granularity={llm.act_scale_granularity!r}."
             )

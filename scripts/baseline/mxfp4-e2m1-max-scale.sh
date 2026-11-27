@@ -1,0 +1,41 @@
+# MXFP4×MXFP4 W4A4: UE8M0 scale mode e2m1_max (amax/s ≤ 6 before E2M1).
+# pipeline=none. Default ocp mode ([4,8)) is unchanged when this flag is omitted.
+export HF_ENDPOINT=https://hf-mirror.com
+CUDA_VISIBLE_DEVICES=5 uv run python scripts/build_pack.py build \
+    --model pi05 \
+    --checkpoint /data/share/pi05_libero_finetuned_v044 \
+    --device cuda \
+    --params-dtype bfloat16 \
+    --build-seed 0 \
+    --calibration-source file \
+    --calibration-data ../calibration_data/pi05_libero_rollout_ns120_s7_c50_j2_e10_v2.npz \
+    --calibration-noise-mode reproducible \
+    --num-samples 120 \
+    --noise-ensemble-k 1 \
+    --llm-weight-format mxfp \
+    --llm-act-format mxfp \
+    --dit-weight-format mxfp \
+    --dit-act-format mxfp \
+    --llm-weight-bits 4 \
+    --llm-act-bits 4 \
+    --dit-weight-bits 4 \
+    --dit-act-bits 4 \
+    --llm-act-scale-mode dynamic \
+    --llm-act-scale-granularity per_block \
+    --llm-group-size 32 \
+    --dit-act-scale-mode dynamic \
+    --dit-act-scale-granularity per_block \
+    --dit-group-size 32 \
+    --llm-quant gptq \
+    --llm-gptq-block-size 128 \
+    --dit-quant gptq \
+    --dit-gptq-block-size 128 \
+    --llm-mxfp4-scale-mode e2m1_max \
+    --dit-mxfp4-scale-mode e2m1_max \
+    --llm-pipeline smooth \
+    --llm-smooth-alpha 0.5 \
+    --llm-smooth-mxfp4-refine \
+    --dit-pipeline smooth \
+    --dit-smooth-alpha 0.5 \
+    --dit-smooth-mxfp4-refine \
+    --output /data/share/qvla-packs-v1/pi05_libero-c50-s0-W4A4_mxfpxmxfp-cal_rollout_v2-ns120-k1-llm_pipeline_smooth-smooth_alpha_05_refine-dit_pipeline_smooth-smooth_alpha_05_refine-mxfp4_scale_e2m1_max-test1.pt

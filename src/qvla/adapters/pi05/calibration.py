@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Iterator
 
 import numpy as np
@@ -12,23 +13,43 @@ from qvla.adapters.pi05.config import PI05AdapterConfig
 
 logger = logging.getLogger(__name__)
 
-_TASK_POOL = (
-    "pick up the object and place it in the basket",
-    "open the drawer and put the cup inside",
-    "move the red block to the left side of the table",
-    "stack the small box on top of the large box",
-    "close the door of the microwave gently",
-)
-
 
 def iter_calibration_batches(cfg: PI05AdapterConfig, num_samples: int, *, state_dim: int) -> Iterator[dict]:
     if cfg.calibration_source == "file":
         yield from _iter_file_batches(cfg, num_samples)
         return
-    yield from _iter_synthetic_batches(num_samples, state_dim=state_dim, seed=cfg.seed)
+    if not cfg.calibration_prompts:
+        raise ValueError(
+            "calibration_source='synthetic' requires calibration_prompts "
+            "(e.g. 'calvin_abc_d' under qvla.calibration.prompt_sets)."
+        )
+    from qvla.calibration.prompts import load_prompt_list
+
+    prompts = load_prompt_list(cfg.calibration_prompts)
+    logger.info(
+        "PI05Adapter: synthetic image/state with enumerated prompts "
+        "(%s, n_prompts=%d).",
+        cfg.calibration_prompts,
+        len(prompts),
+    )
+    yield from _iter_synthetic_batches(
+        num_samples,
+        state_dim=state_dim,
+        seed=cfg.seed,
+        prompts=prompts,
+    )
 
 
-def _iter_synthetic_batches(num_samples: int, *, state_dim: int, seed: int) -> Iterator[dict]:
+def _iter_synthetic_batches(
+    num_samples: int,
+    *,
+    state_dim: int,
+    seed: int,
+    prompts: Sequence[str],
+) -> Iterator[dict]:
+    """Synthetic random image/state; prompts cycle through ``prompts``."""
+    if not prompts:
+        raise ValueError("Synthetic calibration requires a non-empty prompt pool.")
     rng = np.random.default_rng(seed)
     for i in range(num_samples):
         yield {
@@ -37,7 +58,7 @@ def _iter_synthetic_batches(num_samples: int, *, state_dim: int, seed: int) -> I
                 "wrist_image": rng.integers(0, 255, (256, 256, 3), dtype=np.uint8),
             },
             "states": rng.standard_normal(state_dim).astype(np.float32),
-            "task_description": _TASK_POOL[i % len(_TASK_POOL)],
+            "task_description": prompts[i % len(prompts)],
         }
 
 

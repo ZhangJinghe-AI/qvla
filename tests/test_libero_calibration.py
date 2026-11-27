@@ -30,7 +30,9 @@ def test_pi05_adapter_defaults_to_synthetic(tmp_path):
     from qvla.adapters.pi05 import PI05Adapter, PI05AdapterConfig
 
     _write_min_pi05_checkpoint_config(tmp_path)
-    adapter = PI05Adapter(PI05AdapterConfig.from_checkpoint(tmp_path))
+    adapter = PI05Adapter(
+        PI05AdapterConfig.from_checkpoint(tmp_path, calibration_prompts="calvin_abc_d")
+    )
     assert adapter.calibration_source == "synthetic"
     batches = list(adapter.iter_calibration_batches(2))
     assert len(batches) == 2

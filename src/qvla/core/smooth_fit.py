@@ -72,6 +72,9 @@ def fit_smooth_scale(
     fisher_beta: float = 0.0,
     s_min: float = 1e-4,
     s_max: float = 1e4,
+    mxfp4_refine: bool = False,
+    mxfp4_block_refine: bool = False,
+    mxfp4_scale_mode: str = "ocp",
 ) -> torch.Tensor:
     """Fit :math:`s` for one layer.
 
@@ -98,6 +101,15 @@ def fit_smooth_scale(
         disables Fisher reweighting.
     s_min, s_max:
         Hard clamps on ``s`` to bound the weight-column blow-up.
+    mxfp4_refine:
+        When True, apply :func:`refine_smooth_scale_mxfp4` on-device before
+        the CPU copy. Default False keeps classic SmoothQuant bit-identical.
+    mxfp4_block_refine:
+        When True, apply :func:`refine_smooth_scale_mxfp4_block`. Mutually
+        exclusive with ``mxfp4_refine``.
+    mxfp4_scale_mode:
+        UE8M0 formula used inside MXFP4 refine (``ocp`` / ``e2m1_max``).
+        Must match the pack's quantize scale mode. Default ``ocp``.
 
     Raises
     ------
@@ -201,7 +213,313 @@ def fit_smooth_scale(
         used_fisher,
     )
 
+    if bool(mxfp4_refine) and bool(mxfp4_block_refine):
+        raise ValueError(
+            "mxfp4_refine and mxfp4_block_refine are mutually exclusive."
+        )
+    if mxfp4_refine:
+        return refine_smooth_scale_mxfp4(
+            layer_name=layer_name,
+            smooth_scale=s,
+            act_channel_amax=a,
+            epsilon=float(epsilon),
+            s_min=float(s_min),
+            s_max=float(s_max),
+            scale_mode=mxfp4_scale_mode,
+        )
+    if mxfp4_block_refine:
+        return refine_smooth_scale_mxfp4_block(
+            layer_name=layer_name,
+            smooth_scale=s,
+            act_channel_amax=a,
+            epsilon=float(epsilon),
+            s_min=float(s_min),
+            s_max=float(s_max),
+            scale_mode=mxfp4_scale_mode,
+        )
+
     return s.cpu().to(torch.float32).contiguous()
 
 
-__all__ = ["fit_smooth_scale", "pmean_per_step_channel_amax"]
+def refine_smooth_scale_mxfp4(
+    *,
+    layer_name: str | None,
+    smooth_scale: torch.Tensor,
+    act_channel_amax: torch.Tensor,
+    block_size: int = 32,
+    top_k: int = 3,
+    epsilon: float = 1e-5,
+    s_min: float = 1e-4,
+    s_max: float = 1e4,
+    scale_mode: str = "ocp",
+) -> torch.Tensor:
+    """Retune SmoothQuant ``s`` so MXFP4 block peaks prefer E2M1 max 6.
+
+    After classic SmoothQuant, each MX block (size ``block_size``) ranks
+    channels by calibrated ``a_j / s_j`` and keeps the top ``top_k``.  Each
+    selected channel is treated as a prospective block champion and its
+    ``s`` is set so ``(a/s) / ue8m0(a/s)`` lands on ``FP4_E2M1_MAX`` (6)::
+
+        n = (a/s0) / mx_scale(a/s0; scale_mode)
+        s = s0 * (n / 6)
+
+    ``scale_mode`` must match quantize (``ocp`` → n∈[4,8); ``e2m1_max`` →
+    n∈(3,6]).  Runs on ``act_channel_amax``'s device.  Returns float32 CPU
+    ``s``, matching :func:`fit_smooth_scale`.
+    """
+    from qvla.core.quantize import (
+        FP4_E2M1_MAX,
+        MXFP4_BLOCK_SIZE,
+        _mxfp4_scale_from_amax,
+        _validate_mxfp4_scale_mode,
+    )
+
+    scale_mode = _validate_mxfp4_scale_mode(scale_mode)
+
+    if int(block_size) != int(MXFP4_BLOCK_SIZE):
+        raise ValueError(
+            f"MXFP4 smooth refine requires block_size={MXFP4_BLOCK_SIZE}, "
+            f"got {block_size}."
+        )
+    if int(top_k) < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k}.")
+    if smooth_scale.ndim != 1:
+        raise ValueError(
+            f"smooth_scale must be 1-D, got {tuple(smooth_scale.shape)}."
+        )
+    K = int(smooth_scale.numel())
+    if act_channel_amax.ndim != 1 or int(act_channel_amax.numel()) != K:
+        raise ValueError(
+            f"act_channel_amax must have shape ({K},), got "
+            f"{tuple(act_channel_amax.shape)}."
+        )
+    if K % int(block_size) != 0:
+        raise ValueError(
+            f"MXFP4 smooth refine requires K divisible by {block_size}, "
+            f"got K={K}."
+        )
+    if not (float(s_min) > 0.0 and float(s_max) > float(s_min)):
+        raise ValueError(
+            f"s_min / s_max invalid: got s_min={s_min}, s_max={s_max}."
+        )
+    if float(epsilon) <= 0.0:
+        raise ValueError(f"epsilon must be > 0, got {epsilon}.")
+
+    device = act_channel_amax.device
+    a = act_channel_amax.detach().to(device=device, dtype=torch.float32).abs()
+    s0 = smooth_scale.detach().to(device=device, dtype=torch.float32)
+    if not torch.isfinite(s0).all() or not bool((s0 > 0).all().item()):
+        raise ValueError(
+            f"smooth_scale for layer {layer_name!r} must be finite and > 0."
+        )
+
+    v = a / s0.clamp_min(float(epsilon))
+    n_blocks = K // int(block_size)
+    v_blocks = v.view(n_blocks, int(block_size))
+    k_pick = min(int(top_k), int(block_size))
+    _topk_vals, topk_idx = torch.topk(v_blocks, k=k_pick, dim=1)
+    del _topk_vals
+    block_offsets = (
+        torch.arange(n_blocks, device=device, dtype=torch.long) * int(block_size)
+    )
+    abs_idx = (block_offsets.unsqueeze(1) + topk_idx.to(torch.long)).reshape(-1)
+
+    a_sel = a.index_select(0, abs_idx)
+    alive = a_sel > float(epsilon)
+    if not bool(alive.any().item()):
+        logger.info(
+            "SmoothQuant MXFP4 refine %s: no live top-%d channels; s unchanged.",
+            layer_name,
+            k_pick,
+        )
+        return s0.cpu().to(torch.float32).contiguous()
+
+    abs_idx_alive = abs_idx[alive]
+    v_sel = v.index_select(0, abs_idx_alive)
+    s0_sel = s0.index_select(0, abs_idx_alive)
+    n_sel = v_sel / _mxfp4_scale_from_amax(v_sel, mode=scale_mode)
+    s_new_sel = (s0_sel * (n_sel / float(FP4_E2M1_MAX))).clamp(
+        min=float(s_min), max=float(s_max)
+    )
+    if not torch.isfinite(s_new_sel).all():
+        raise ValueError(
+            f"MXFP4 smooth refine for layer {layer_name!r} produced "
+            "non-finite s."
+        )
+
+    s_out = s0.clone()
+    s_out.index_copy_(0, abs_idx_alive, s_new_sel)
+
+    logger.info(
+        "SmoothQuant MXFP4 refine %s: scale_mode=%s top_k=%d blocks=%d "
+        "updated=%d/%d s in [%.3e, %.3e]",
+        layer_name,
+        scale_mode,
+        k_pick,
+        n_blocks,
+        int(abs_idx_alive.numel()),
+        K,
+        float(s_out.min().item()),
+        float(s_out.max().item()),
+    )
+    return s_out.cpu().to(torch.float32).contiguous()
+
+
+def refine_smooth_scale_mxfp4_block(
+    *,
+    layer_name: str | None,
+    smooth_scale: torch.Tensor,
+    act_channel_amax: torch.Tensor,
+    block_size: int = 32,
+    near_ratio: float = 0.9,
+    epsilon: float = 1e-5,
+    s_min: float = 1e-4,
+    s_max: float = 1e4,
+    scale_mode: str = "ocp",
+) -> torch.Tensor:
+    """Block-max MXFP4 SmoothQuant refine (shared γ + MX QDQ pick).
+
+    Unlike :func:`refine_smooth_scale_mxfp4` (per-channel top-k → n=6), this
+    targets the quantity UE8M0 actually uses::
+
+        M = max_j (a_j / s0_j)
+        γ0 = (M / ue8m0(M; scale_mode)) / 6
+
+    Channels with ``a_j/s0_j >= near_ratio · M`` share one γ.  Candidates
+    ``γ ∈ γ0 · {0.85,0.90,0.95,1,1.05,1.10}`` are scored by MXFP4 QDQ MSE on
+    the calibrated channel-amax vector (same ``scale_mode``); the best γ is
+    applied.  Runs on ``act_channel_amax``'s device; returns float32 CPU ``s``.
+    """
+    from qvla.core.quantize import (
+        FP4_E2M1_MAX,
+        MXFP4_BLOCK_SIZE,
+        _fp4_e2m1_quantize,
+        _mxfp4_scale_from_amax,
+        _validate_mxfp4_scale_mode,
+    )
+
+    scale_mode = _validate_mxfp4_scale_mode(scale_mode)
+
+    if int(block_size) != int(MXFP4_BLOCK_SIZE):
+        raise ValueError(
+            f"MXFP4 block refine requires block_size={MXFP4_BLOCK_SIZE}, "
+            f"got {block_size}."
+        )
+    if not (0.0 < float(near_ratio) <= 1.0):
+        raise ValueError(
+            f"near_ratio must be in (0, 1], got {near_ratio}."
+        )
+    if smooth_scale.ndim != 1:
+        raise ValueError(
+            f"smooth_scale must be 1-D, got {tuple(smooth_scale.shape)}."
+        )
+    K = int(smooth_scale.numel())
+    if act_channel_amax.ndim != 1 or int(act_channel_amax.numel()) != K:
+        raise ValueError(
+            f"act_channel_amax must have shape ({K},), got "
+            f"{tuple(act_channel_amax.shape)}."
+        )
+    if K % int(block_size) != 0:
+        raise ValueError(
+            f"MXFP4 block refine requires K divisible by {block_size}, "
+            f"got K={K}."
+        )
+    if not (float(s_min) > 0.0 and float(s_max) > float(s_min)):
+        raise ValueError(
+            f"s_min / s_max invalid: got s_min={s_min}, s_max={s_max}."
+        )
+    if float(epsilon) <= 0.0:
+        raise ValueError(f"epsilon must be > 0, got {epsilon}.")
+
+    device = act_channel_amax.device
+    a = act_channel_amax.detach().to(device=device, dtype=torch.float32).abs()
+    s0 = smooth_scale.detach().to(device=device, dtype=torch.float32)
+    if not torch.isfinite(s0).all() or not bool((s0 > 0).all().item()):
+        raise ValueError(
+            f"smooth_scale for layer {layer_name!r} must be finite and > 0."
+        )
+
+    bs = int(block_size)
+    n_blocks = K // bs
+    eps = float(epsilon)
+    v = a / s0.clamp_min(eps)
+    a_b = a.view(n_blocks, bs)
+    s0_b = s0.view(n_blocks, bs)
+    v_b = v.view(n_blocks, bs)
+    M = v_b.amax(dim=1)
+    alive = M > eps
+    if not bool(alive.any().item()):
+        logger.info(
+            "SmoothQuant MXFP4 block refine %s: no live blocks; s unchanged.",
+            layer_name,
+        )
+        return s0.cpu().to(torch.float32).contiguous()
+
+    scale_M = _mxfp4_scale_from_amax(M.clamp_min(eps), mode=scale_mode)
+    gamma0 = (M / scale_M) / float(FP4_E2M1_MAX)
+    near = (v_b >= (float(near_ratio) * M.unsqueeze(1))) & (a_b > eps)
+
+    rels = torch.tensor(
+        [0.85, 0.90, 0.95, 1.00, 1.05, 1.10],
+        device=device,
+        dtype=torch.float32,
+    )
+    n_cand = int(rels.numel())
+    gamma_cands = gamma0.unsqueeze(0) * rels.unsqueeze(1)  # (C, nb)
+    g = gamma_cands.unsqueeze(2)  # (C, nb, 1)
+    near_e = near.unsqueeze(0)
+    s_cand = torch.where(near_e, s0_b.unsqueeze(0) * g, s0_b.unsqueeze(0)).clamp(
+        min=float(s_min), max=float(s_max)
+    )
+    v_cand = a_b.unsqueeze(0) / s_cand.clamp_min(eps)
+    M_cand = v_cand.amax(dim=2)
+    scale_cand = _mxfp4_scale_from_amax(
+        M_cand.reshape(-1), mode=scale_mode
+    ).view(n_cand, n_blocks)
+    scaled = v_cand / scale_cand.unsqueeze(2).clamp_min(eps)
+    _, q_grid = _fp4_e2m1_quantize(scaled.reshape(-1))
+    q_vals = q_grid.view(n_cand, n_blocks, bs) * scale_cand.unsqueeze(2)
+    x_hat = q_vals * s_cand
+    err = ((x_hat - a_b.unsqueeze(0)) ** 2).sum(dim=2)  # (C, nb)
+    # Dead blocks: keep s0 by forcing the γ=γ0·1.00 candidate.
+    one_idx = int((rels - 1.0).abs().argmin().item())
+    err = err.clone()
+    err[:, ~alive] = float("inf")
+    err[one_idx, ~alive] = 0.0
+
+    best = err.argmin(dim=0)  # (nb,)
+    best_gamma = gamma_cands.gather(0, best.unsqueeze(0)).squeeze(0)
+    s_out_b = torch.where(
+        near & alive.unsqueeze(1),
+        (s0_b * best_gamma.unsqueeze(1)).clamp(min=float(s_min), max=float(s_max)),
+        s0_b,
+    )
+    s_out = s_out_b.reshape(K)
+    if not torch.isfinite(s_out).all():
+        raise ValueError(
+            f"MXFP4 block refine for layer {layer_name!r} produced "
+            "non-finite s."
+        )
+
+    n_updated = int((near & alive.unsqueeze(1)).sum().item())
+    logger.info(
+        "SmoothQuant MXFP4 block refine %s: scale_mode=%s near_ratio=%.2f "
+        "blocks=%d updated=%d/%d s in [%.3e, %.3e]",
+        layer_name,
+        scale_mode,
+        float(near_ratio),
+        n_blocks,
+        n_updated,
+        K,
+        float(s_out.min().item()),
+        float(s_out.max().item()),
+    )
+    return s_out.cpu().to(torch.float32).contiguous()
+
+
+__all__ = [
+    "fit_smooth_scale",
+    "pmean_per_step_channel_amax",
+    "refine_smooth_scale_mxfp4",
+    "refine_smooth_scale_mxfp4_block",
+]

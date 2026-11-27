@@ -18,7 +18,9 @@ from qvla.calibration.file import (
     make_file_calibration_provider,
     save_calibration_dataset,
 )
+from qvla.calibration.prompts import load_prompt_list
 from qvla.adapters.pi05 import PI05Adapter, PI05AdapterConfig
+from qvla.adapters.pi05.calibration import _iter_synthetic_batches
 
 
 def _write_min_pi05_checkpoint_config(checkpoint_dir: Path) -> None:
@@ -142,3 +144,54 @@ def test_pi05_adapter_file_source_requires_path(tmp_path):
     )
     with pytest.raises(ValueError, match="calibration_data_path"):
         list(adapter.iter_calibration_batches(1))
+
+
+def test_pi05_synthetic_uses_enumerated_prompts(tmp_path):
+    ckpt = tmp_path / "checkpoint"
+    ckpt.mkdir()
+    _write_min_pi05_checkpoint_config(ckpt)
+    adapter = PI05Adapter(
+        PI05AdapterConfig.from_checkpoint(
+            ckpt,
+            calibration_source="synthetic",
+            calibration_prompts="calvin_abc_d",
+            seed=123,
+        )
+    )
+    batches = list(adapter.iter_calibration_batches(3))
+    prompts = load_prompt_list("calvin_abc_d")
+    assert [b["task_description"] for b in batches] == [
+        prompts[0],
+        prompts[1],
+        prompts[2],
+    ]
+    assert batches[0]["images"]["image"].dtype == np.uint8
+    assert batches[0]["states"].shape == (8,)
+
+
+def test_synthetic_requires_calibration_prompts(tmp_path):
+    ckpt = tmp_path / "checkpoint"
+    ckpt.mkdir()
+    _write_min_pi05_checkpoint_config(ckpt)
+    adapter = PI05Adapter(
+        PI05AdapterConfig.from_checkpoint(ckpt, calibration_source="synthetic")
+    )
+    with pytest.raises(ValueError, match="requires calibration_prompts"):
+        list(adapter.iter_calibration_batches(1))
+
+
+def test_iter_synthetic_batches_rejects_empty_prompts():
+    with pytest.raises(ValueError, match="non-empty prompt pool"):
+        list(_iter_synthetic_batches(1, state_dim=8, seed=0, prompts=()))
+
+
+def test_load_prompt_list_calvin_abc_d():
+    prompts = load_prompt_list("calvin_abc_d")
+    assert len(prompts) == 32
+    assert "grasp and lift the red block" in prompts
+    assert load_prompt_list("calvin_abc_d.py") == prompts
+
+
+def test_load_prompt_list_unknown():
+    with pytest.raises(ValueError, match="Unknown calibration prompt set"):
+        load_prompt_list("does_not_exist")

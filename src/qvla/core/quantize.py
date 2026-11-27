@@ -369,6 +369,53 @@ def nvfp4_quantize_activation(
     return dequant.reshape(orig_shape)
 
 
+def nvfp4_static_global_scale_from_channel_amax(
+    channel_amax: torch.Tensor,
+) -> torch.Tensor:
+    """Calibrate one FP32 NVFP4 global scale from per-channel activation amax."""
+    if channel_amax.ndim != 1:
+        raise ValueError(
+            "NVFP4 static global scale expects 1D channel_amax, got shape "
+            f"{tuple(channel_amax.shape)}."
+        )
+    return (
+        channel_amax.to(torch.float32).amax().clamp_min(1e-12)
+        / (FP8_E4M3_MAX * FP4_E2M1_MAX)
+    ).reshape(1)
+
+
+def nvfp4_quantize_activation_static_global(
+    x: torch.Tensor,
+    global_scale: torch.Tensor,
+    *,
+    group_size: int = NVFP4_BLOCK_SIZE,
+) -> torch.Tensor:
+    """NVFP4 QDQ with a calibrated global scale and dynamic block-16 scales."""
+    _validate_nvfp4_group_size(group_size)
+    if x.shape[-1] % group_size != 0:
+        raise ValueError(
+            f"NVFP4 activations require last dim divisible by "
+            f"group_size={group_size}, got {x.shape[-1]}."
+        )
+    if global_scale.ndim != 1 or int(global_scale.numel()) != 1:
+        raise ValueError(
+            "NVFP4 static global scale must have shape (1,), got "
+            f"{tuple(global_scale.shape)}."
+        )
+
+    x32 = x.to(torch.float32)
+    orig_shape = x32.shape
+    num_blocks = orig_shape[-1] // group_size
+    blocks = x32.reshape(*orig_shape[:-1], num_blocks, group_size)
+    s_global = global_scale.to(device=x32.device, dtype=torch.float32)
+    s_block = _cast_fp8_e4m3(
+        (blocks.abs().amax(dim=-1) / FP4_E2M1_MAX) / s_global
+    ).clamp_min(1e-12)
+    effective_scale = s_block * s_global
+    _, q_vals = _fp4_e2m1_quantize(blocks / effective_scale.unsqueeze(-1))
+    return (q_vals * effective_scale.unsqueeze(-1)).reshape(orig_shape)
+
+
 def nvfp4_static_act_scales_from_channel_amax(
     channel_amax: torch.Tensor,
     *,
@@ -437,12 +484,15 @@ def nvfp4_quantize_activation_static(
 # MXFP4 — OCP Microscaling (E2M1 elements + UE8M0 scale, block size 32).      #
 #                                                                             #
 #   x ≈ x_e2m1 * s_block                                                      #
-#   s_block = 2^(floor(log2(block_amax)) - emax_e2m1)   # emax_e2m1 = 2       #
-#   then round-trip through float8_e8m0fnu                                    #
+#                                                                             #
+#   scale modes (UE8M0, then float8_e8m0fnu round-trip):                       #
+#     "ocp"      — 2^(floor(log2(amax)) - 2)  →  amax/s ∈ [4, 8)  (default)  #
+#     "e2m1_max" — 2^ceil(log2(amax / 6))     →  amax/s ∈ (3, 6]             #
 # --------------------------------------------------------------------------- #
 
 MXFP4_BLOCK_SIZE = 32
 MXFP4_E2M1_EMAX = 2.0  # unbiased max exponent of E2M1
+MXFP4_SCALE_MODES = frozenset({"ocp", "e2m1_max"})
 
 
 def _validate_mxfp4_group_size(group_size: int) -> None:
@@ -452,35 +502,69 @@ def _validate_mxfp4_group_size(group_size: int) -> None:
         )
 
 
+def _validate_mxfp4_scale_mode(mode: str) -> str:
+    if mode not in MXFP4_SCALE_MODES:
+        raise ValueError(
+            f"mxfp4_scale_mode must be one of {sorted(MXFP4_SCALE_MODES)}, "
+            f"got {mode!r}."
+        )
+    return mode
+
+
 def _cast_fp8_e8m0(x: torch.Tensor) -> torch.Tensor:
     """Round-trip through UE8M0 (OCP MX block scale dtype)."""
     return x.to(torch.float8_e8m0fnu).to(torch.float32)
 
 
-def _mxfp4_scale_from_amax(amax: torch.Tensor) -> torch.Tensor:
-    """OCP MXFP4 shared scale ``2^(floor(log2(amax)) - 2)`` via UE8M0.
-
-    Uses float32 exponent bit tricks instead of ``log2``/``exp2``. Temporary
-    workaround for ``torch.exp2`` hitting ``CUDA driver error: invalid
-    argument`` on a wedged GPU; also stays CUDA-graph safe (no CPU copies).
-    Remove once the device/driver state is healthy again.
-    """
+def _mxfp4_scale_from_amax_ocp(amax: torch.Tensor) -> torch.Tensor:
+    """OCP shared scale ``2^(floor(log2(amax)) - 2)`` → amax/s ∈ [4, 8)."""
     # clamp_min(tiny) keeps values in the normal range, so floor(log2(x)) is
     # exactly the unbiased IEEE754 exponent field.
     amax32 = amax.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny)
     bits = amax32.contiguous().view(torch.int32)
     floor_log2 = ((bits >> 23) & 0xFF) - 127
-    # scale = 2^(floor_log2 - EMAX) with mantissa 0
     biased = (floor_log2 - int(MXFP4_E2M1_EMAX) + 127).clamp(1, 254)
     scale = (biased.to(torch.int32) << 23).view(torch.float32)
     return _cast_fp8_e8m0(scale).clamp_min(torch.finfo(torch.float32).tiny)
 
 
+def _mxfp4_scale_from_amax_e2m1_max(amax: torch.Tensor) -> torch.Tensor:
+    """UE8M0 scale ``2^ceil(log2(amax / 6))`` so amax/s ∈ (3, 6]."""
+    tiny = torch.finfo(torch.float32).tiny
+    amax32 = amax.to(torch.float32).clamp_min(tiny)
+    target = amax32 / float(FP4_E2M1_MAX)
+    bits = target.contiguous().view(torch.int32)
+    floor_log2 = ((bits >> 23) & 0xFF) - 127
+    mantissa = bits & 0x7FFFFF
+    ceil_log2 = torch.where(mantissa == 0, floor_log2, floor_log2 + 1)
+    biased = (ceil_log2 + 127).clamp(1, 254)
+    scale = (biased.to(torch.int32) << 23).view(torch.float32)
+    return _cast_fp8_e8m0(scale).clamp_min(tiny)
+
+
+def _mxfp4_scale_from_amax(
+    amax: torch.Tensor, *, mode: str = "ocp"
+) -> torch.Tensor:
+    """Dispatch MXFP4 UE8M0 block scale from ``amax``.
+
+    Default ``mode='ocp'`` preserves the original [4, 8) mapping.  Uses
+    float32 exponent bit tricks (CUDA-graph safe; no ``log2``/``exp2``).
+    """
+    mode = _validate_mxfp4_scale_mode(mode)
+    if mode == "ocp":
+        return _mxfp4_scale_from_amax_ocp(amax)
+    return _mxfp4_scale_from_amax_e2m1_max(amax)
+
+
 def mxfp4_quantize(
-    w: torch.Tensor, *, group_size: int = MXFP4_BLOCK_SIZE
+    w: torch.Tensor,
+    *,
+    group_size: int = MXFP4_BLOCK_SIZE,
+    scale_mode: str = "ocp",
 ) -> QuantizedWeight:
-    """OCP MXFP4 RTN: E2M1 codes + per-block UE8M0 scale (block size 32)."""
+    """MXFP4 RTN: E2M1 codes + per-block UE8M0 scale (block size 32)."""
     _validate_mxfp4_group_size(group_size)
+    scale_mode = _validate_mxfp4_scale_mode(scale_mode)
     w_fp32 = w.detach().to(torch.float32)
     N, K = w_fp32.shape
     if K % group_size != 0:
@@ -488,7 +572,9 @@ def mxfp4_quantize(
             f"MXFP4 requires K divisible by group_size={group_size}, got K={K}."
         )
     blocks = w_fp32.reshape(N, K // group_size, group_size)
-    s_block = _mxfp4_scale_from_amax(blocks.abs().amax(dim=2))
+    s_block = _mxfp4_scale_from_amax(
+        blocks.abs().amax(dim=2), mode=scale_mode
+    )
     scaled = (blocks / s_block.unsqueeze(2)).reshape(N, K)
     codes, _ = _fp4_e2m1_quantize(scaled)
     return QuantizedWeight(
@@ -524,13 +610,15 @@ def mxfp4_quantize_activation(
     x: torch.Tensor,
     *,
     group_size: int = MXFP4_BLOCK_SIZE,
+    scale_mode: str = "ocp",
 ) -> torch.Tensor:
-    """Online OCP MXFP4 for activations (software emulation).
+    """Online MXFP4 for activations (software emulation).
 
     Each token row uses independent per-32-element UE8M0 block scales along
     the last dimension (no per-sample global scale, unlike NVFP4).
     """
     _validate_mxfp4_group_size(group_size)
+    scale_mode = _validate_mxfp4_scale_mode(scale_mode)
     if x.shape[-1] % group_size != 0:
         raise ValueError(
             f"MXFP4 activations require last dim divisible by "
@@ -542,7 +630,9 @@ def mxfp4_quantize_activation(
     flat = x32.reshape(-1, D)
     num_blocks = D // group_size
     blocks = flat.reshape(flat.shape[0], num_blocks, group_size)
-    s_block = _mxfp4_scale_from_amax(blocks.abs().amax(dim=2))
+    s_block = _mxfp4_scale_from_amax(
+        blocks.abs().amax(dim=2), mode=scale_mode
+    )
     scaled = blocks / s_block.unsqueeze(2)
     _, q_vals = _fp4_e2m1_quantize(scaled)
     return (q_vals * s_block.unsqueeze(2)).reshape(orig_shape)
@@ -702,12 +792,15 @@ def rtn_quantize(
     group_size: int = 128,
     weight_bits: int = 4,
     weight_format: str = "int",
+    mxfp4_scale_mode: str = "ocp",
 ) -> QuantizedWeight:
     """Plain round-to-nearest. The fastest baseline."""
     if weight_format == "nvfp":
         return nvfp4_quantize(w, group_size=group_size)
     if weight_format == "mxfp":
-        return mxfp4_quantize(w, group_size=group_size)
+        return mxfp4_quantize(
+            w, group_size=group_size, scale_mode=mxfp4_scale_mode
+        )
     w_fp32 = w.detach().to(torch.float32)
     scale = _int_fp_compute_scale(
         w_fp32, group_size, weight_bits=weight_bits, weight_format=weight_format,
@@ -732,6 +825,7 @@ def rtn_residual_quantize(
     keep_top_k_outlier_cols: int = 0,
     weight_bits: int = 4,
     weight_format: str = "int",
+    mxfp4_scale_mode: str = "ocp",
 ) -> QuantizedWeight:
     """RTN with a low-rank-ish residual to absorb the brightest outliers.
 
@@ -767,7 +861,11 @@ def rtn_residual_quantize(
             weight_scale_2=qw.weight_scale_2,
         )
     if weight_format == "mxfp":
-        qw = mxfp4_quantize(w_quantizable, group_size=group_size)
+        qw = mxfp4_quantize(
+            w_quantizable,
+            group_size=group_size,
+            scale_mode=mxfp4_scale_mode,
+        )
         return QuantizedWeight(
             qweight=qw.qweight,
             weight_scale=qw.weight_scale,
@@ -875,6 +973,7 @@ def gptq_quantize(
     damp_percent: float = 0.01,
     weight_bits: int = 4,
     weight_format: str = "int",
+    mxfp4_scale_mode: str = "ocp",
 ) -> QuantizedWeight:
     """GPTQ from Frantar et al. 2022.
 
@@ -898,6 +997,7 @@ def gptq_quantize(
         _validate_nvfp4_group_size(group_size)
     elif use_mxfp:
         _validate_mxfp4_group_size(group_size)
+        mxfp4_scale_mode = _validate_mxfp4_scale_mode(mxfp4_scale_mode)
     elif weight_format in ("int", "fp"):
         gmax = _int_fp_grid_max(weight_format, weight_bits)
     else:
@@ -958,7 +1058,9 @@ def gptq_quantize(
                     s_block[:, grp] = _cast_fp8_e4m3(raw).clamp_min(1e-12)
                 elif use_mxfp:
                     block_amax = grp_view.abs().amax(dim=1).clamp_min(1e-12)
-                    scales[:, grp] = _mxfp4_scale_from_amax(block_amax)
+                    scales[:, grp] = _mxfp4_scale_from_amax(
+                        block_amax, mode=mxfp4_scale_mode
+                    )
                 else:
                     amax = grp_view.abs().amax(dim=1).clamp_min_(1e-12)
                     scales[:, grp] = amax / gmax
@@ -1034,6 +1136,7 @@ def quantize_weight(
     gptq_block_size: int = 128,
     gptq_damp_percent: float = 0.01,
     rtn_residual_top_k: int = 8,
+    mxfp4_scale_mode: str = "ocp",
 ) -> QuantizedWeight:
     """Dispatch to the requested quantizer.
 
@@ -1050,6 +1153,7 @@ def quantize_weight(
         return rtn_quantize(
             w, group_size=group_size, weight_bits=weight_bits,
             weight_format=weight_format,
+            mxfp4_scale_mode=mxfp4_scale_mode,
         )
     if quantizer == "rtn_residual":
         return rtn_residual_quantize(
@@ -1058,6 +1162,7 @@ def quantize_weight(
             keep_top_k_outlier_cols=rtn_residual_top_k,
             weight_bits=weight_bits,
             weight_format=weight_format,
+            mxfp4_scale_mode=mxfp4_scale_mode,
         )
     if quantizer == "gptq":
         if hessian is None:
@@ -1067,6 +1172,7 @@ def quantize_weight(
             group_size=group_size,
             block_size=gptq_block_size,
             damp_percent=gptq_damp_percent,
+            mxfp4_scale_mode=mxfp4_scale_mode,
             weight_bits=weight_bits,
             weight_format=weight_format,
         )
@@ -1135,6 +1241,10 @@ __all__ = [
     "nvfp4_dequantize",
     "nvfp4_quantize",
     "nvfp4_quantize_activation",
+    "nvfp4_quantize_activation_static",
+    "nvfp4_quantize_activation_static_global",
+    "nvfp4_static_act_scales_from_channel_amax",
+    "nvfp4_static_global_scale_from_channel_amax",
     "channel_percentile_amax",
     "token_percentile_amax",
     "percentile_amax",

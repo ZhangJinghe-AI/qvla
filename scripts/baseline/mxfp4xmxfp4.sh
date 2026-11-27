@@ -1,0 +1,47 @@
+# MXFP4×MXFP4 W4A4: pi05 RoboCasa; LLM/DiT=clip,smooth (clip from build.sh); alpha=0.7, mxfp4-scale-mode=e2m1_max.
+# No rotation / mxfp4-refine.
+export HF_ENDPOINT=https://hf-mirror.com
+CUDA_VISIBLE_DEVICES=6 uv run python scripts/build_pack.py build \
+    --model pi05 \
+    --checkpoint /data/share/pi05_robocasa \
+    --device cuda \
+    --params-dtype bfloat16 \
+    --build-seed 100 \
+    --calibration-source file \
+    --calibration-data ../calibration_data/pi05_robocasa_rollout_ns300_s7_c50_j2_e10_prompt_v3.npz \
+    --calibration-noise-mode reproducible \
+    --num-samples 300 \
+    --noise-ensemble-k 1 \
+    --llm-weight-format mxfp \
+    --llm-act-format mxfp \
+    --dit-weight-format mxfp \
+    --dit-act-format mxfp \
+    --llm-weight-bits 4 \
+    --llm-act-bits 4 \
+    --dit-weight-bits 4 \
+    --dit-act-bits 4 \
+    --llm-act-scale-mode dynamic \
+    --llm-act-scale-granularity per_block \
+    --llm-group-size 32 \
+    --dit-act-scale-mode dynamic \
+    --dit-act-scale-granularity per_block \
+    --dit-group-size 32 \
+    --llm-quant gptq \
+    --llm-gptq-block-size 128 \
+    --dit-quant gptq \
+    --dit-gptq-block-size 128 \
+    --llm-mxfp4-scale-mode e2m1_max \
+    --dit-mxfp4-scale-mode e2m1_max \
+    --llm-pipeline clip,smooth \
+    --llm-act-outlier-std-k 3 \
+    --llm-act-outlier-fit-tokens image \
+    --llm-act-outlier-median-amax-ratio 0.05 \
+    --llm-smooth-alpha 0.7 \
+    --dit-pipeline clip,smooth \
+    --dit-act-outlier-std-k 3 \
+    --dit-act-outlier-fit-tokens all \
+    --dit-act-outlier-output-budget 0.001 \
+    --dit-act-outlier-action-sensitivity \
+    --action-sensitivity-batch-size 4 \
+    --dit-smooth-alpha 0.7 \
+    --output /data/share/qvla-packs-v1/pi05_robocasa-c50-s100-W4A4_mxfpxmxfp-cal_v3-ns300-llm_pipeline_clip_smooth-clip_mean_3std_image_mask_median_amax_005-smooth_alpha_07-dit_pipeline_clip_smooth-clip_mean_3std_all_output_budget_1e3_gc_b4-smooth_alpha_07-mxfp4_e2m1_max-test1.pt

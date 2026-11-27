@@ -350,6 +350,12 @@ class PipelineBuild:
     # None: hard max over all tokens/steps (original). Positive p: DiT
     # per-step absmax then p-mean. See ``ScopeConfig.smooth_step_pmean_p``.
     smooth_step_pmean_p: float | None = None
+    # After classic SQ, retune top-3 channels/MX block toward E2M1 max 6.
+    smooth_mxfp4_refine: bool = False
+    # Block-max shared-γ refine (mutually exclusive with channel refine).
+    smooth_mxfp4_block_refine: bool = False
+    # UE8M0 formula for MXFP4 refine; must match ScopeConfig.mxfp4_scale_mode.
+    mxfp4_scale_mode: str = "ocp"
     # fitted data (set by fit_step or externally)
     act_clip: torch.Tensor | None = None
     smooth_scale: torch.Tensor | None = None
@@ -514,6 +520,9 @@ class PipelineBuild:
                     epsilon=self.smooth_epsilon,
                     fisher=self.smooth_fisher,
                     fisher_beta=self.smooth_fisher_beta,
+                    mxfp4_refine=bool(self.smooth_mxfp4_refine),
+                    mxfp4_block_refine=bool(self.smooth_mxfp4_block_refine),
+                    mxfp4_scale_mode=str(self.mxfp4_scale_mode),
                 )
         else:
             raise ValueError(f"Unknown pipeline step {step!r}.")

@@ -61,28 +61,42 @@ def groot_outlier_token_keep_mask(
     return (image | ~valid).cpu()
 
 
-_TASK_POOL = (
-    "pick up the object and place it in the basket",
-    "open the drawer and put the cup inside",
-    "move the red block to the left side of the table",
-    "stack the small box on top of the large box",
-    "close the door of the microwave gently",
-)
-
-
 def iter_calibration_batches(
     cfg: GR00TAdapterConfig, processor, num_samples: int
 ) -> Iterator[dict]:
     if cfg.calibration_source == "file":
         yield from _iter_file_batches(cfg, processor, num_samples)
         return
-    yield from _iter_synthetic_batches(cfg, processor, num_samples, seed=cfg.seed)
+    if not cfg.calibration_prompts:
+        raise ValueError(
+            "calibration_source='synthetic' requires calibration_prompts "
+            "(e.g. 'calvin_abc_d' under qvla.calibration.prompt_sets)."
+        )
+    from qvla.calibration.prompts import load_prompt_list
+
+    prompts = load_prompt_list(cfg.calibration_prompts)
+    logger.info(
+        "GR00TAdapter: synthetic video/state with enumerated prompts "
+        "(%s, n_prompts=%d).",
+        cfg.calibration_prompts,
+        len(prompts),
+    )
+    yield from _iter_synthetic_batches(
+        cfg, processor, num_samples, seed=cfg.seed, prompts=prompts
+    )
 
 
 def _iter_synthetic_batches(
-    cfg: GR00TAdapterConfig, processor, num_samples: int, *, seed: int
+    cfg: GR00TAdapterConfig,
+    processor,
+    num_samples: int,
+    *,
+    seed: int,
+    prompts: list[str] | tuple[str, ...],
 ) -> Iterator[dict]:
-    """Generate synthetic calibration observations matching the processor modality config."""
+    """Synthetic random video/state; language cycles through ``prompts``."""
+    if not prompts:
+        raise ValueError("Synthetic calibration requires a non-empty prompt pool.")
     rng = np.random.default_rng(seed)
     modality_config = processor.modality_config
     tag = processor.embodiment_tag
@@ -106,8 +120,9 @@ def _iter_synthetic_batches(
         for key in state_keys:
             dim = int(processor.norm_params[tag]["state"][key]["dim"])
             state[key] = (rng.random((1, state_time, dim)) * 2 - 1).astype(np.float32)
+        task = prompts[i % len(prompts)]
         language = {
-            language_key: [[_TASK_POOL[i % len(_TASK_POOL)] for _ in range(language_time)]]
+            language_key: [[task for _ in range(language_time)]]
         }
         yield {"video": video, "state": state, "language": language}
 

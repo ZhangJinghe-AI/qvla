@@ -61,6 +61,27 @@ def test_dit_quant_override():
     assert cfg.dit.act_scale_mode == "per_step"
 
 
+def test_nvfp_static_global_act_scale_mode_override():
+    args = _parse(
+        [
+            "--model", "pi05",
+            "--checkpoint", "/ckpt",
+            "--output", "/out.pt",
+            "--llm-act-format", "nvfp",
+            "--llm-group-size", "16",
+            "--llm-act-scale-mode", "static_global",
+            "--llm-act-scale-granularity", "per_block",
+            "--dit-act-format", "nvfp",
+            "--dit-group-size", "16",
+            "--dit-act-scale-mode", "static_global",
+            "--dit-act-scale-granularity", "per_block",
+        ]
+    )
+    cfg = build_pack.build_config_from_args(args)
+    assert cfg.llm.act_scale_mode == "static_global"
+    assert cfg.dit.act_scale_mode == "static_global"
+
+
 def test_shared_and_per_scope_weight_bits():
     args = _parse(
         [

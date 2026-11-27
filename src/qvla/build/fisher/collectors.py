@@ -64,13 +64,16 @@ def hutchinson_probe_signs(
         if sample_index < 0:
             raise ValueError(f"sample_index must be >= 0, got {sample_index}.")
         generator = torch.Generator(device=device)
-        generator.manual_seed(
+        # Keep seed in signed-int64 range for Generator.manual_seed
+        # (seed * 1_000_003**3 overflows int64 for build_seed >= ~10).
+        mixed = (
             int(seed) * 1_000_003**3
             + (int(sample_index) + 1) * 1_000_003**2
             + (int(noise_index) + 1) * 1_000_003
             + int(probe_idx)
             + 1
-        )
+        ) % (2**63 - 1)
+        generator.manual_seed(mixed)
         bits = torch.randint(
             0,
             2,

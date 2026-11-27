@@ -24,6 +24,7 @@ Examples::
         --embodiment-tag LIBERO_PANDA \\
         --processor-model-name-or-path /data/share/Cosmos-Reason2-2B \\
         --calibration-source synthetic \\
+        --calibration-prompts calvin_abc_d \\
         -vv
 
     # Fisher-driven perm on DiT (opt into rotation pipeline)
@@ -122,6 +123,7 @@ def _scope_overrides(prefix: str, args: argparse.Namespace) -> dict:
     mapping = {
         f"{prefix}_quant": "weight_quantizer",
         f"{prefix}_weight_format": "weight_format",
+        f"{prefix}_mxfp4_scale_mode": "mxfp4_scale_mode",
         f"{prefix}_act_format": "act_format",
         f"{prefix}_pipeline": "pipeline",
         f"{prefix}_weight_bits": "weight_bits",
@@ -142,6 +144,8 @@ def _scope_overrides(prefix: str, args: argparse.Namespace) -> dict:
         f"{prefix}_smooth_fisher_beta": "smooth_fisher_beta",
         f"{prefix}_smooth_act_percentile": "smooth_act_percentile",
         f"{prefix}_smooth_step_pmean_p": "smooth_step_pmean_p",
+        f"{prefix}_smooth_mxfp4_refine": "smooth_mxfp4_refine",
+        f"{prefix}_smooth_mxfp4_block_refine": "smooth_mxfp4_block_refine",
         f"{prefix}_act_outlier_kappa": "act_outlier_kappa",
         f"{prefix}_act_outlier_bulk_percentile": (
             "act_outlier_bulk_percentile"
@@ -280,6 +284,18 @@ def build_adapter_kwargs(args: argparse.Namespace) -> dict:
                 "--calibration-data is required when --calibration-source=file"
             )
         kwargs["calibration_data_path"] = calibration_data
+    calibration_prompts = getattr(args, "calibration_prompts", None)
+    if calibration_source == "synthetic":
+        if not calibration_prompts:
+            raise ValueError(
+                "--calibration-prompts is required when --calibration-source=synthetic "
+                "(e.g. calvin_abc_d)."
+            )
+        kwargs["calibration_prompts"] = calibration_prompts
+    elif calibration_prompts:
+        raise ValueError(
+            "--calibration-prompts is only valid with --calibration-source=synthetic"
+        )
 
     embodiment_tag = getattr(args, "embodiment_tag", None)
     processor_model_name_or_path = getattr(args, "processor_model_name_or_path", None)
@@ -345,6 +361,18 @@ def _add_scope_args(
         ),
     )
     g.add_argument(
+        f"--{prefix}-mxfp4-scale-mode",
+        choices=("ocp", "e2m1_max"),
+        default=None,
+        dest=f"{prefix}_mxfp4_scale_mode",
+        help=(
+            f"{help_prefix} MXFP4 UE8M0 block-scale formula: "
+            "ocp (default) → amax/s in [4, 8); "
+            "e2m1_max → 2^ceil(log2(amax/6)) so amax/s in (3, 6] "
+            "before E2M1. Only used when weight/act format is mxfp."
+        ),
+    )
+    g.add_argument(
         f"--{prefix}-pipeline",
         type=parse_pipeline_string,
         default=None,
@@ -394,9 +422,10 @@ def _add_scope_args(
         default=None,
         dest=f"{prefix}_act_scale_granularity",
         help=(
-            "Activation scale granularity for static / per_step: "
+            "Activation scale granularity for static / static_global / per_step: "
             "per_token (default), per_channel, or per_block (dynamic "
-            "per-token blocks, or NVFP4 static token-shared blocks; "
+            "per-token blocks, NVFP4 static-global dynamic blocks, or "
+            "NVFP4 static token-shared blocks; "
             "block size comes from group_size)."
         ),
     )
@@ -523,6 +552,34 @@ def _add_scope_args(
             "a_j=(mean_t a_j,t^p)^(1/p) from per-step channel absmax. "
             f"Requires 'smooth' in --{prefix}-pipeline, num_steps>1, and "
             f"--{prefix}-smooth-act-percentile 100."
+        ),
+    )
+    g.add_argument(
+        f"--{prefix}-smooth-mxfp4-refine",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        dest=f"{prefix}_smooth_mxfp4_refine",
+        help=(
+            f"{help_prefix} After classic SmoothQuant, retune the top-3 "
+            "a_j/s_j channels in each MXFP4 block so UE8M0-normalized "
+            "peaks prefer E2M1 max 6 over the waste region near 8. "
+            f"Requires 'smooth' in --{prefix}-pipeline and "
+            f"--{prefix}-act-format mxfp. Mutually exclusive with "
+            f"--{prefix}-smooth-mxfp4-block-refine. Default: off."
+        ),
+    )
+    g.add_argument(
+        f"--{prefix}-smooth-mxfp4-block-refine",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        dest=f"{prefix}_smooth_mxfp4_block_refine",
+        help=(
+            f"{help_prefix} After classic SmoothQuant, apply a shared γ to "
+            "near-max channels in each MXFP4 block so the block amax "
+            "prefers E2M1 max 6; γ picked by MX QDQ MSE on channel amax. "
+            f"Requires 'smooth' in --{prefix}-pipeline and "
+            f"--{prefix}-act-format mxfp. Mutually exclusive with "
+            f"--{prefix}-smooth-mxfp4-refine. Default: off."
         ),
     )
     g.add_argument(
@@ -933,6 +990,15 @@ def _build_build_parser() -> argparse.ArgumentParser:
         "--calibration-data",
         default=None,
         help="Path to a .npz file when --calibration-source=file.",
+    )
+    cal.add_argument(
+        "--calibration-prompts",
+        default=None,
+        help=(
+            "Required for --calibration-source=synthetic. Prompt set name under "
+            "qvla.calibration.prompt_sets (e.g. calvin_abc_d). "
+            "Image/state stay random; prompts cycle through PROMPTS."
+        ),
     )
     return parser
 

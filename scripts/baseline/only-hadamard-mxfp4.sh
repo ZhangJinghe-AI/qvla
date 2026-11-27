@@ -1,4 +1,4 @@
-# SmoothQuant-only MXFP4×MXFP4 W4A4 baseline: pipeline=smooth, no clip / rotation.
+# MXFP4×MXFP4 W4A4 baseline: pipeline=hadamard only (no clip / smooth).
 export HF_ENDPOINT=https://hf-mirror.com
 CUDA_VISIBLE_DEVICES=5 uv run python scripts/build_pack.py build \
     --model pi05 \
@@ -29,6 +29,6 @@ CUDA_VISIBLE_DEVICES=5 uv run python scripts/build_pack.py build \
     --llm-gptq-block-size 128 \
     --dit-quant gptq \
     --dit-gptq-block-size 128 \
-    --llm-pipeline smooth \
-    --dit-pipeline smooth \
-    --output /data/share/qvla-packs-v1/pi05_libero-chunksize50-seed0-reproducible_noise-W4A4_llm_dit_mxfpxmxfp-cal_rollout_v2-ns120-k1-llm_pipeline_smooth-dit_pipeline_smooth-llm_act_dynamic-dit_act_dynamic-test1.pt
+    --llm-pipeline hadamard \
+    --dit-pipeline hadamard \
+    --output /data/share/qvla-packs-v1/pi05_libero-c50-s0-W4A4_mxfpxmxfp-cal_rollout_v2-ns120-k1-llm_pipeline_hadamard-dit_pipeline_hadamard-test1.pt

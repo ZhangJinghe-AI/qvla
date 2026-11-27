@@ -35,7 +35,9 @@ from qvla.core.quantize import (
     QuantizedWeight, dequantize, gptq_quantize, is_no_quant, no_quantize,
     mxfp4_quantize_activation, nvfp4_quantize_activation,
     nvfp4_quantize_activation_static,
+    nvfp4_quantize_activation_static_global,
     nvfp4_static_act_scales_from_channel_amax, quantize_weight, rtn_quantize,
+    nvfp4_static_global_scale_from_channel_amax,
     rtn_residual_quantize, symmetric_quant_range,
 )
 from qvla.build.collector import (
@@ -753,7 +755,7 @@ def test_per_token_scales_tile_across_batch():
 
 
 # --------------------------------------------------------------------------- #
-# NVFP4 activation (dynamic only)                                             #
+# NVFP4 activation                                                           #
 # --------------------------------------------------------------------------- #
 
 
@@ -847,6 +849,91 @@ def test_nvfp_static_act_forward_uses_baked_scales():
     assert torch.allclose(x_q, expected)
 
 
+def test_nvfp_static_global_matches_dynamic_for_one_sample():
+    torch.manual_seed(0)
+    x = torch.randn(5, 64)
+    global_scale = nvfp4_static_global_scale_from_channel_amax(
+        x.abs().amax(dim=0)
+    )
+    expected = nvfp4_quantize_activation(x, group_size=16, num_samples=1)
+    actual = nvfp4_quantize_activation_static_global(
+        x, global_scale, group_size=16
+    )
+    assert torch.equal(actual, expected)
+
+
+def test_nvfp_static_global_act_forward_uses_baked_global_scale():
+    torch.manual_seed(0)
+    K, N = 64, 32
+    W = torch.randn(N, K) * 0.05
+    qw = rtn_quantize(W, group_size=16, weight_format="nvfp")
+    x = torch.randn(5, K)
+    global_scale = nvfp4_static_global_scale_from_channel_amax(
+        x.abs().amax(dim=0)
+    )
+    layer_pack = LayerPack(
+        name="llm.layer",
+        scope="llm",
+        in_features=K,
+        out_features=N,
+        bias_present=False,
+        qweight=qw.qweight,
+        weight_scale=qw.weight_scale,
+        group_size=qw.group_size,
+        weight_bits=qw.weight_bits,
+        weight_format="nvfp",
+        weight_scale_2=qw.weight_scale_2,
+        rotation=identity_transform(K, 64),
+        act_bits=4,
+        act_format="nvfp",
+        act_scale_mode="static_global",
+        act_scale_granularity="per_block",
+        act_scale_table=global_scale,
+        bias=None,
+        residual=None,
+    )
+    layer = QuantLinear(
+        layer_pack,
+        return_tuple=False,
+        skip_bias_add=False,
+        output_dtype=torch.float32,
+        device="cpu",
+    )
+    x_q, _ = layer._quantize_activation(x)
+    expected = nvfp4_quantize_activation_static_global(
+        x, global_scale, group_size=16
+    )
+    assert torch.equal(x_q, expected)
+    assert layer(x).shape == (5, N)
+
+
+def test_nvfp_static_global_builder_calibrates_one_scalar():
+    from qvla.build.builder import _build_act_scale_table
+
+    x = torch.randn(7, 64)
+    stats = LayerStats(in_features=64)
+    stats.init(
+        64,
+        1,
+        "cpu",
+        amax_plan=AmaxCollectPlan(collect_cross_channel=True),
+    )
+    stats.update(x, step=None)
+    cfg = ScopeConfig(
+        group_size=16,
+        act_format="nvfp",
+        act_bits=4,
+        act_scale_mode="static_global",
+        act_scale_granularity="per_block",
+    )
+    table = _build_act_scale_table(stats, cfg)
+    assert table is not None and table.shape == (1,)
+    expected = nvfp4_static_global_scale_from_channel_amax(
+        x.abs().amax(dim=0)
+    )
+    assert torch.equal(table, expected)
+
+
 def test_nvfp_dynamic_act_is_independent_across_samples():
     torch.manual_seed(0)
     fixed = torch.randn(3, 32)
@@ -880,6 +967,30 @@ def test_nvfp_act_accepts_static_per_block():
     )
     assert cfg.act_scale_mode == "static"
     assert cfg.act_scale_granularity == "per_block"
+
+
+def test_nvfp_act_accepts_static_global():
+    cfg = QVLAConfig(
+        llm=ScopeConfig(
+            group_size=16,
+            weight_format="nvfp",
+            act_format="nvfp",
+            act_bits=4,
+            act_scale_mode="static_global",
+            act_scale_granularity="per_block",
+        ),
+        dit=ScopeConfig(
+            group_size=16,
+            weight_format="nvfp",
+            act_format="nvfp",
+            act_bits=4,
+            act_scale_mode="static_global",
+            act_scale_granularity="per_block",
+            num_steps=10,
+        ),
+    )
+    assert cfg.llm.act_scale_mode == "static_global"
+    assert cfg.dit.act_scale_mode == "static_global"
 
 
 def test_nvfp_act_accepts_per_step():
@@ -1196,6 +1307,31 @@ def test_mxfp_gptq_and_roundtrip():
     x = torch.randn(3, 64)
     out = mxfp4_quantize_activation(x, group_size=32)
     assert out.shape == x.shape
+
+
+def test_mxfp_scale_mode_ocp_vs_e2m1_max():
+    from qvla.core.quantize import FP4_E2M1_MAX, _mxfp4_scale_from_amax
+
+    # Values that land near 8 under OCP.
+    amax = torch.tensor([7.9, 15.5, 3.0, 6.0])
+    s_ocp = _mxfp4_scale_from_amax(amax, mode="ocp")
+    n_ocp = amax / s_ocp
+    assert torch.all((n_ocp >= 4.0) & (n_ocp < 8.0))
+
+    s_max = _mxfp4_scale_from_amax(amax, mode="e2m1_max")
+    n_max = amax / s_max
+    assert torch.all(n_max <= FP4_E2M1_MAX + 1e-5)
+    assert torch.all(n_max > 3.0)
+
+    # Default dispatch must match ocp.
+    assert torch.equal(_mxfp4_scale_from_amax(amax), s_ocp)
+
+    x = torch.randn(2, 64)
+    out_ocp = mxfp4_quantize_activation(x, group_size=32, scale_mode="ocp")
+    out_default = mxfp4_quantize_activation(x, group_size=32)
+    assert torch.equal(out_ocp, out_default)
+    out_e2 = mxfp4_quantize_activation(x, group_size=32, scale_mode="e2m1_max")
+    assert out_e2.shape == x.shape
 
 
 def test_mxfp_qvla_config_dynamic_ok():

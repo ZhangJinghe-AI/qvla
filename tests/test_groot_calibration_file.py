@@ -9,9 +9,13 @@ import pytest
 import torch
 
 from qvla.adapters.groot.calibration import (
+    _iter_synthetic_batches,
     file_batch_to_groot_obs,
     groot_outlier_token_keep_mask,
+    iter_calibration_batches,
 )
+from qvla.adapters.groot.config import GR00TAdapterConfig
+from qvla.calibration.prompts import load_prompt_list
 
 
 def _libero_processor_stub():
@@ -117,4 +121,46 @@ def test_groot_outlier_token_keep_mask_rejects_bad_scope():
             torch.tensor([1]),
             token_scope="task",
             image_token_id=10,
+        )
+
+
+def test_groot_synthetic_requires_calibration_prompts(tmp_path):
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text("{}", encoding="utf-8")
+    cfg = GR00TAdapterConfig.from_checkpoint(ckpt, calibration_source="synthetic")
+    with pytest.raises(ValueError, match="requires calibration_prompts"):
+        list(iter_calibration_batches(cfg, _libero_processor_stub(), 1))
+
+
+def test_groot_synthetic_uses_enumerated_prompts(tmp_path):
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text("{}", encoding="utf-8")
+    cfg = GR00TAdapterConfig.from_checkpoint(
+        ckpt,
+        calibration_source="synthetic",
+        calibration_prompts="calvin_abc_d",
+        seed=0,
+    )
+    batches = list(iter_calibration_batches(cfg, _libero_processor_stub(), 2))
+    prompts = load_prompt_list("calvin_abc_d")
+    lang_key = "annotation.human.action.task_description"
+    assert batches[0]["language"][lang_key] == [[prompts[0]]]
+    assert batches[1]["language"][lang_key] == [[prompts[1]]]
+    assert "image" in batches[0]["video"]
+    assert "x" in batches[0]["state"]
+
+
+def test_groot_iter_synthetic_rejects_empty_prompts():
+    cfg = GR00TAdapterConfig(checkpoint_path="/tmp", calibration_prompts="x")
+    with pytest.raises(ValueError, match="non-empty prompt pool"):
+        next(
+            _iter_synthetic_batches(
+                cfg,
+                _libero_processor_stub(),
+                1,
+                seed=0,
+                prompts=tuple(),
+            )
         )

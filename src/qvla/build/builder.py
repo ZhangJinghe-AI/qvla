@@ -48,6 +48,7 @@ from qvla.core.quantize import (
     FP4_E2M1_MAX,
     is_no_quant,
     nvfp4_static_act_scales_from_channel_amax,
+    nvfp4_static_global_scale_from_channel_amax,
     percentile_amax,
     quantize_weight,
     symmetric_quant_range,
@@ -83,7 +84,7 @@ def _fisher_targets_for_gptq(
 
 def _needs_offline_act_scale(scope_cfg: ScopeConfig) -> bool:
     """True when the runtime uses a baked ``act_scale_table`` (not dynamic)."""
-    return scope_cfg.act_scale_mode in ("static", "per_step")
+    return scope_cfg.act_scale_mode in ("static", "static_global", "per_step")
 
 
 
@@ -134,10 +135,11 @@ def _build_act_scale_table(
     if is_no_quant(scope_cfg.act_bits):
         return None
     if scope_cfg.act_format == "nvfp":
-        if scope_cfg.act_scale_mode not in ("static", "per_step"):
+        if scope_cfg.act_scale_mode not in ("static", "static_global", "per_step"):
             raise ValueError(
                 "NVFP4 offline act_scale_table requires act_scale_mode "
-                f"'static' or 'per_step'; got {scope_cfg.act_scale_mode!r}."
+                f"'static', 'static_global', or 'per_step'; got "
+                f"{scope_cfg.act_scale_mode!r}."
             )
         if scope_cfg.act_scale_granularity != "per_block":
             raise ValueError(
@@ -145,8 +147,10 @@ def _build_act_scale_table(
                 f"act_scale_granularity='per_block', got "
                 f"{scope_cfg.act_scale_granularity!r}."
             )
-        if scope_cfg.act_scale_mode == "static":
+        if scope_cfg.act_scale_mode in ("static", "static_global"):
             amax = _act_scale_amax(stats, scope_cfg)
+            if scope_cfg.act_scale_mode == "static_global":
+                return nvfp4_static_global_scale_from_channel_amax(amax)
             return nvfp4_static_act_scales_from_channel_amax(
                 amax, group_size=scope_cfg.group_size
             )
@@ -524,6 +528,11 @@ def _build_rotations_pipeline_wise(
                 smooth_fisher=fisher_sensitivities.get(name),
                 smooth_fisher_beta=float(scope_cfg.smooth_fisher_beta),
                 smooth_step_pmean_p=scope_cfg.smooth_step_pmean_p,
+                smooth_mxfp4_refine=bool(scope_cfg.smooth_mxfp4_refine),
+                smooth_mxfp4_block_refine=bool(
+                    scope_cfg.smooth_mxfp4_block_refine
+                ),
+                mxfp4_scale_mode=str(scope_cfg.mxfp4_scale_mode),
             )
 
         for step_index, step in enumerate(pipeline):
@@ -679,6 +688,7 @@ def _make_layer_pack(
         hessian=H_rot,
         gptq_block_size=scope_cfg.gptq_block_size,
         gptq_damp_percent=scope_cfg.gptq_damp_percent,
+        mxfp4_scale_mode=str(scope_cfg.mxfp4_scale_mode),
     )
 
     act_scale_table: torch.Tensor | None = None
@@ -704,6 +714,7 @@ def _make_layer_pack(
         rotation=rotation,
         act_bits=scope_cfg.act_bits,
         act_format=scope_cfg.act_format,
+        mxfp4_scale_mode=str(scope_cfg.mxfp4_scale_mode),
         act_scale_mode=scope_cfg.act_scale_mode,
         act_scale_granularity=scope_cfg.act_scale_granularity,
         act_scale_table=act_scale_table,

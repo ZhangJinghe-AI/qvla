@@ -48,6 +48,8 @@ class GR00TAdapterConfig:
     params_dtype: str = "bfloat16"
     calibration_source: CalibrationSource = "synthetic"
     calibration_data_path: Path | None = None
+    # Optional prompt-set name under qvla.calibration.prompt_sets (e.g. calvin_abc_d).
+    calibration_prompts: str | None = None
     seed: int = 0
     embodiment_tag: str = "LIBERO_PANDA"
     processor_model_name_or_path: str = DEFAULT_PROCESSOR_MODEL_NAME_OR_PATH
