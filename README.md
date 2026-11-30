@@ -122,7 +122,8 @@ the full-precision model) instead of plain activation statistics alone.
 The new model server (`pi05-phyai-qvla.py`) does:
 
 ```python
-from qvla import Pack, enable_quantization
+from qvla import enable_quantization
+from qvla.core.pack import Pack
 
 # 1. Build PhyAI model normally.
 self._engine = Engine(EngineArgs(plugin="pi05", ...))
@@ -141,6 +142,14 @@ include/exclude regex pair, and replaces each match with an
 `QuantLinear` carrying its share of the pack. Per-step DiT activation
 scales remain correct under CUDA-graph capture because the Euler loop is
 unrolled at capture time (see `step_context.py`).
+
+For a dynamic NVFP4 W4A4 pack with group size 16, pass
+`fake_quant_mode="fp32_global_post"` to `enable_quantization` to run an FP32
+GEMM on block-dequantized operands. The result is multiplied by the product
+of the activation and weight global scales before casting to the output dtype.
+Use the same pack and provide `nvfp_activation_num_samples` for the batch.
+Set `torch.set_float32_matmul_precision("highest")` before CUDA inference.
+The default `fake_quant_mode="bf16"` uses the existing fake quant path.
 
 ## Multi-model story
 

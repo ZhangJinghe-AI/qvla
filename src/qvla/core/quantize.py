@@ -296,11 +296,11 @@ def nvfp4_quantize(
 
 def nvfp4_dequantize(
     codes: torch.Tensor,
-    s_global: torch.Tensor,
+    s_global: torch.Tensor | None,
     s_block: torch.Tensor,
     group_size: int = NVFP4_BLOCK_SIZE,
 ) -> torch.Tensor:
-    """``x = e2m1(codes) * s_block * s_global``."""
+    """Decode with block scales and an optional global scale."""
     _validate_nvfp4_group_size(group_size)
     N, K = codes.shape
     if K % group_size != 0 or s_block.shape != (N, K // group_size):
@@ -310,11 +310,10 @@ def nvfp4_dequantize(
             f"got {tuple(s_block.shape)}."
         )
     vals = _fp4_e2m1_dequantize(codes, device=codes.device)
-    return (
-        vals.reshape(N, K // group_size, group_size)
-        * s_block.unsqueeze(2)
-        * s_global.reshape(1, 1, 1)
-    ).reshape(N, K)
+    dequant = vals.reshape(N, K // group_size, group_size) * s_block.unsqueeze(2)
+    if s_global is not None:
+        dequant = dequant * s_global.reshape(1, 1, 1)
+    return dequant.reshape(N, K)
 
 
 def nvfp4_quantize_activation(
@@ -329,6 +328,20 @@ def nvfp4_quantize_activation(
     ``s_block`` along the last dimension, then rounds to E2M1 and dequantizes
     back to float. Leading rows must contain equally sized, contiguous samples.
     """
+    dequant, _ = _nvfp4_dynamic_activation(
+        x, group_size=group_size, num_samples=num_samples, apply_global_scale=True
+    )
+    return dequant
+
+
+def _nvfp4_dynamic_activation(
+    x: torch.Tensor,
+    *,
+    group_size: int,
+    num_samples: int,
+    apply_global_scale: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return FP32 decoded activations and global scales of shape (B, 1, 1)."""
     _validate_nvfp4_group_size(group_size)
     if num_samples <= 0:
         raise ValueError(f"num_samples must be positive, got {num_samples}.")
@@ -365,8 +378,9 @@ def nvfp4_quantize_activation(
     effective_scale = s_global * s_block
     scaled = blocks / effective_scale.unsqueeze(3)
     _, q_vals = _fp4_e2m1_quantize(scaled)
-    dequant = q_vals * effective_scale.unsqueeze(3)
-    return dequant.reshape(orig_shape)
+    dequant_scale = effective_scale if apply_global_scale else s_block
+    dequant = q_vals * dequant_scale.unsqueeze(3)
+    return dequant.reshape(orig_shape), s_global
 
 
 def nvfp4_static_global_scale_from_channel_amax(

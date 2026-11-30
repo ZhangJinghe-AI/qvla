@@ -150,6 +150,7 @@ def _build_replacement(
     device,
     output_dtype,
     nvfp_activation_num_samples: int | None,
+    fake_quant_mode: str,
 ) -> QuantLinear:
     return QuantLinear(
         pack_entry,
@@ -158,6 +159,7 @@ def _build_replacement(
         output_dtype=output_dtype,
         device=device,
         nvfp_activation_num_samples=nvfp_activation_num_samples,
+        fake_quant_mode=fake_quant_mode,
     )
 
 
@@ -169,6 +171,7 @@ def enable_quantization(
     output_dtype=None,
     strict: bool = True,
     nvfp_activation_num_samples: int | None = None,
+    fake_quant_mode: str = "bf16",
 ) -> list[str]:
     """Swap every matched linear in ``model`` with an :class:`QuantLinear`.
 
@@ -185,11 +188,16 @@ def enable_quantization(
         nvfp_activation_num_samples: Number of equal, contiguous samples in
             every NVFP4 activation tensor. Required when the pack quantizes
             activations as NVFP4.
+        fake_quant_mode: Use "bf16" for the existing fake quant path or
+            "fp32_global_post" for dynamic NVFP4 W4A4. The latter uses FP32
+            GEMM followed by global scaling and the output dtype cast.
 
     Returns:
         The list of qualified names that were replaced.
     """
     assert isinstance(pack, Pack)
+    if fake_quant_mode not in ("bf16", "fp32_global_post"):
+        raise ValueError(f"Unknown fake_quant_mode={fake_quant_mode!r}.")
     cfg = pack.config
 
     # Collect target modules from the host model.
@@ -222,7 +230,7 @@ def enable_quantization(
         if output_dtype is None:
             output_dtype = ref_weight.dtype
 
-    replaced: list[str] = []
+    replacements: dict[str, QuantLinear] = {}
     for name, scope, original in target_modules:
         if name not in pack.layers:
             logger.debug("Skipping %s (no pack entry, strict=False).", name)
@@ -233,16 +241,18 @@ def enable_quantization(
                 "Pack entry %s has scope=%s but model regex classified it as %s. "
                 "Using the pack's scope.", name, entry.scope, scope,
             )
-        # Build replacement and slot it in.
-        new_mod = _build_replacement(
+        replacements[name] = _build_replacement(
             entry,
             original,
             device,
             output_dtype,
             nvfp_activation_num_samples,
+            fake_quant_mode,
         )
+    # Finish validation before changing the host model.
+    for name, new_mod in replacements.items():
         _set_submodule(model, name, new_mod)
-        replaced.append(name)
+    replaced = list(replacements)
 
     logger.info(
         "QVLA: replaced %d / %d linear layers (pack=%s, model_kind=%s).",
