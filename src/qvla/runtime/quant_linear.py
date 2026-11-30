@@ -70,6 +70,31 @@ from qvla.core.pipeline import apply_input_pipeline
 
 logger = logging.getLogger(__name__)
 
+_GLOBAL_POST_MODES = ("fp32_global_post", "fp16_global_post")
+_FAKE_QUANT_MODES = ("bf16", *_GLOBAL_POST_MODES)
+_HAS_MM_OUT_DTYPE = hasattr(torch.ops.aten.mm, "dtype")
+
+
+def _fp16_matmul_if_exact(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    """Use FP16 operands with FP32 accumulation when the backend and data allow it."""
+    # Comparing round trips requires a host decision in eager mode.
+    if (
+        not _HAS_MM_OUT_DTYPE
+        or not x.is_cuda
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+        or torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+        or getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+    ):
+        return None
+    x_half = x.to(torch.float16)
+    if not torch.equal(x_half.float(), x):
+        return None
+    weight_half = weight.to(torch.float16)
+    if not torch.equal(weight_half.float(), weight):
+        return None
+    return torch.mm(x_half, weight_half.t(), out_dtype=torch.float32)
+
 
 @dataclass(frozen=True)
 class _RuntimeFlags:
@@ -138,9 +163,9 @@ class QuantLinear(nn.Module):
         self.act_scale_mode = pack.act_scale_mode
         self.act_scale_granularity = pack.act_scale_granularity
         self.name = pack.name
-        if fake_quant_mode not in ("bf16", "fp32_global_post"):
+        if fake_quant_mode not in _FAKE_QUANT_MODES:
             raise ValueError(f"Unknown fake_quant_mode={fake_quant_mode!r}.")
-        if fake_quant_mode == "fp32_global_post":
+        if fake_quant_mode in _GLOBAL_POST_MODES:
             if (
                 self.weight_format != "nvfp"
                 or self.act_format != "nvfp"
@@ -151,12 +176,12 @@ class QuantLinear(nn.Module):
                 or self.act_scale_granularity != "per_block"
             ):
                 raise ValueError(
-                    f"QuantLinear({self.name!r}): fp32_global_post requires "
+                    f"QuantLinear({self.name!r}): {fake_quant_mode} requires "
                     "dynamic per-block NVFP4 W4A4 with group_size=16."
                 )
             if pack.weight_scale_2 is None or pack.weight_scale.numel() != 1:
                 raise ValueError(
-                    f"QuantLinear({self.name!r}): fp32_global_post requires "
+                    f"QuantLinear({self.name!r}): {fake_quant_mode} requires "
                     "NVFP4 weight block scales and a scalar weight global scale."
                 )
         if self.weight_format == "nvfp" and self.group_size != 16:
@@ -565,7 +590,7 @@ class QuantLinear(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize activations. Returns ``(x_dequant, scale)``.
 
-        The FP32 post-scale mode returns block-dequantized activations and
+        The post-scale modes return block-dequantized activations and
         the per-sample global scale for the GEMM epilogue.
         """
         if self._act_no_quant:
@@ -575,7 +600,7 @@ class QuantLinear(nn.Module):
             if self.act_scale_mode == "dynamic":
                 num_samples = self._flags.nvfp_activation_num_samples
                 assert num_samples is not None
-                if self._flags.fake_quant_mode == "fp32_global_post":
+                if self._flags.fake_quant_mode in _GLOBAL_POST_MODES:
                     return _nvfp4_dynamic_activation(
                         x_rot,
                         group_size=self.group_size,
@@ -700,18 +725,20 @@ class QuantLinear(nn.Module):
     def _matmul_fp32_global_post(
         self, x_local: torch.Tensor, act_global_scale: torch.Tensor
     ) -> torch.Tensor:
+        mode = self._flags.fake_quant_mode
         if x_local.is_cuda and torch.backends.cuda.matmul.allow_tf32:
             raise RuntimeError(
-                "fp32_global_post requires IEEE FP32 CUDA matmul. "
+                f"{mode} requires IEEE FP32 CUDA matmul. "
                 "Set torch.set_float32_matmul_precision('highest') before inference."
             )
         w_local = nvfp4_dequantize(
             self.qweight, None, self.weight_scale_2.float(), group_size=self.group_size
         )
         with torch.autocast(device_type=x_local.device.type, enabled=False):
-            accum = torch.nn.functional.linear(
-                x_local.reshape(-1, self.in_features), w_local, bias=None
-            )
+            x_mat = x_local.reshape(-1, self.in_features)
+            accum = _fp16_matmul_if_exact(x_mat, w_local) if mode == "fp16_global_post" else None
+            if accum is None:
+                accum = torch.nn.functional.linear(x_mat, w_local, bias=None)
             # The flattened token rows are grouped by sample.
             accum = accum.reshape(act_global_scale.shape[0], -1, self.out_features)
             alpha = act_global_scale * self.weight_scale.float().reshape(())
@@ -735,7 +762,7 @@ class QuantLinear(nn.Module):
             self._step_counter += 1
 
         # 3. Main GEMM.
-        if self._flags.fake_quant_mode == "fp32_global_post":
+        if self._flags.fake_quant_mode in _GLOBAL_POST_MODES:
             y = self._matmul_fp32_global_post(x_q, scale)
         else:
             y = self._matmul_kernel(x_q)

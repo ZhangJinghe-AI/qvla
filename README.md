@@ -151,6 +151,44 @@ Use the same pack and provide `nvfp_activation_num_samples` for the batch.
 Set `torch.set_float32_matmul_precision("highest")` before CUDA inference.
 The default `fake_quant_mode="bf16"` uses the existing fake quant path.
 
+`fp16_global_post` uses FP16 operands with FP32 accumulation, then applies
+the same global scales and output cast. Both block-dequantized operands must
+round-trip through FP16 exactly. Eager CUDA with FP32 matmul output support
+and FP16 reduced-precision accumulation disabled can use the FP16 branch.
+An inexact cast, an unsupported backend, CUDA graph capture, or
+`torch.compile` uses the FP32 post-scale path.
+
+For the Pi0.5 selective experiment on Jetson Thor, set
+`torch.set_float32_matmul_precision("highest")`, disable reduced-precision FP16
+accumulation, and choose the FP16 mode for the MLP down projections:
+
+```python
+import torch
+from qvla import enable_quantization
+
+torch.set_float32_matmul_precision("highest")
+torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+
+enable_quantization(
+    model,
+    pack,
+    output_dtype=torch.bfloat16,
+    nvfp_activation_num_samples=1,
+    fake_quant_mode="fp32_global_post",
+    fake_quant_mode_by_layer={
+        name: "fp16_global_post"
+        for name in pack.layers
+        if name.endswith(".mlp.down_proj")
+    },
+)
+```
+
+The override keys are qualified layer names shared by the model and pack.
+Omit `fake_quant_mode_by_layer` for the FP32 post-scale baseline with the
+same pack and model inputs.
+
 ## Multi-model story
 
 Adding **Groot N1.7** requires only:

@@ -1,3 +1,4 @@
+from copy import deepcopy
 from dataclasses import replace
 
 import pytest
@@ -11,6 +12,7 @@ from qvla.core.pipeline import identity_transform
 from qvla.core.quantize import (
     _fp4_e2m1_dequantize,
     _fp4_e2m1_quantize,
+    _nvfp4_dynamic_activation,
     nvfp4_dequantize,
     nvfp4_quantize_activation,
     rtn_quantize,
@@ -129,3 +131,93 @@ def test_fp32_global_post_rejects_static_activation():
     with pytest.raises(ValueError, match="requires dynamic per-block NVFP4 W4A4"):
         enable_quantization(model, pack, fake_quant_mode="fp32_global_post")
     assert model.get_submodule(name) is original
+
+
+def test_fake_quant_mode_can_be_overridden_for_down_proj():
+    model, pack, name = _model_and_pack()
+    block = model.paligemma_lm.layers[0]
+    block.mlp = nn.Module()
+    block.mlp.down_proj = deepcopy(block.qkv_proj)
+    down_name = "paligemma_lm.layers.0.mlp.down_proj"
+    pack.layers[down_name] = replace(pack.layers[name], name=down_name)
+    baseline = deepcopy(model)
+    options = dict(device="cpu", nvfp_activation_num_samples=1, fake_quant_mode="fp32_global_post")
+
+    assert enable_quantization(
+        model, pack, fake_quant_mode_by_layer={down_name: "fp16_global_post"}, **options
+    ) == [name, down_name]
+    assert enable_quantization(baseline, pack, **options) == [name, down_name]
+    assert model.get_submodule(name)._flags.fake_quant_mode == "fp32_global_post"
+    assert model.get_submodule(down_name)._flags.fake_quant_mode == "fp16_global_post"
+
+    x = torch.randn(1, 3, 32, dtype=torch.bfloat16)
+    for layer_name in (name, down_name):
+        # The FP16 option uses the same FP32 post-scale path on CPU.
+        assert torch.equal(model.get_submodule(layer_name)(x), baseline.get_submodule(layer_name)(x))
+
+
+def test_fake_quant_mode_rejects_an_unmatched_override():
+    model, pack, name = _model_and_pack()
+    original = model.get_submodule(name)
+    with pytest.raises(ValueError, match="keys must name matched Linear layers"):
+        enable_quantization(
+            model, pack, fake_quant_mode_by_layer={"unknown.down_proj": "fp16_global_post"}
+        )
+    assert model.get_submodule(name) is original
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not hasattr(torch.ops.aten.mm, "dtype"),
+    reason="CUDA torch.mm with out_dtype is required",
+)
+def test_fp16_global_post_exact_operands_and_fp32_fallback(monkeypatch):
+    cuda_matmul = torch.backends.cuda.matmul
+    monkeypatch.setattr(cuda_matmul, "allow_tf32", False)
+    monkeypatch.setattr(cuda_matmul, "allow_fp16_reduced_precision_reduction", False)
+    if hasattr(cuda_matmul, "allow_fp16_accumulation"):
+        monkeypatch.setattr(cuda_matmul, "allow_fp16_accumulation", False)
+    model, pack, name = _model_and_pack()
+    baseline = deepcopy(model)
+    options = dict(device="cuda", output_dtype=torch.bfloat16, nvfp_activation_num_samples=2)
+    enable_quantization(model, pack, fake_quant_mode="fp16_global_post", **options)
+    enable_quantization(baseline, pack, fake_quant_mode="fp32_global_post", **options)
+    selected = model.get_submodule(name)
+    original = baseline.get_submodule(name)
+
+    x = torch.ones(2, 3, 32, dtype=torch.bfloat16, device="cuda")
+    x[1] *= 2
+    x_local, gx = _nvfp4_dynamic_activation(
+        x, group_size=16, num_samples=2, apply_global_scale=False
+    )
+    w_local = nvfp4_dequantize(selected.qweight, None, selected.weight_scale_2)
+    assert torch.equal(x_local.to(torch.float16).float(), x_local)
+    assert torch.equal(w_local.to(torch.float16).float(), w_local)
+    mm = torch.mm
+    expected = mm(x_local.reshape(-1, 32).half(), w_local.half().t(), out_dtype=torch.float32)
+    expected = (expected.reshape(2, 3, 7) * (gx * selected.weight_scale)).bfloat16()
+    expected = expected + selected.bias
+    calls = []
+
+    def record_mm(left, right, *, out_dtype):
+        calls.append((left.dtype, right.dtype, out_dtype))
+        return mm(left, right, out_dtype=out_dtype)
+
+    monkeypatch.setattr(torch, "mm", record_mm)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert torch.equal(selected(x), expected)
+    assert calls == [(torch.float16, torch.float16, torch.float32)]
+
+    x_with_tiny_block = x.clone()
+    x_with_tiny_block[..., :16] *= 2.0 ** -30
+    x_local, _ = _nvfp4_dynamic_activation(
+        x_with_tiny_block, group_size=16, num_samples=2, apply_global_scale=False
+    )
+    assert not torch.equal(x_local.half().float(), x_local)
+    assert torch.equal(selected(x_with_tiny_block), original(x_with_tiny_block))
+    assert len(calls) == 1
+
+    # Weights from older packs can also contain the float32 block-scale floor.
+    for module in (selected, original):
+        module.weight_scale_2[:, 0] = 1e-12
+    assert torch.equal(selected(x), original(x))
+    assert len(calls) == 1

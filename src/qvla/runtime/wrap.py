@@ -22,6 +22,7 @@ implementation changed.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 import re
 from typing import Iterable
@@ -30,7 +31,7 @@ import torch.nn as nn
 
 from qvla.config import QVLAConfig, ScopeConfig
 from qvla.core.pack import LayerPack, Pack
-from qvla.runtime.quant_linear import QuantLinear
+from qvla.runtime.quant_linear import QuantLinear, _FAKE_QUANT_MODES
 
 
 logger = logging.getLogger(__name__)
@@ -172,6 +173,7 @@ def enable_quantization(
     strict: bool = True,
     nvfp_activation_num_samples: int | None = None,
     fake_quant_mode: str = "bf16",
+    fake_quant_mode_by_layer: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Swap every matched linear in ``model`` with an :class:`QuantLinear`.
 
@@ -188,16 +190,22 @@ def enable_quantization(
         nvfp_activation_num_samples: Number of equal, contiguous samples in
             every NVFP4 activation tensor. Required when the pack quantizes
             activations as NVFP4.
-        fake_quant_mode: Use "bf16" for the existing fake quant path or
-            "fp32_global_post" for dynamic NVFP4 W4A4. The latter uses FP32
-            GEMM followed by global scaling and the output dtype cast.
+        fake_quant_mode: Default mode for replaced layers. "bf16" selects the
+            existing Fake Quant path. Dynamic NVFP4 W4A4 supports
+            "fp32_global_post" with FP32 operands and "fp16_global_post" with
+            exact FP16 operands when supported. Both use FP32 accumulation
+            followed by global scaling and the output dtype cast.
+        fake_quant_mode_by_layer: Optional mode overrides keyed by the exact
+            qualified names of layers present in both the model and the pack.
 
     Returns:
         The list of qualified names that were replaced.
     """
     assert isinstance(pack, Pack)
-    if fake_quant_mode not in ("bf16", "fp32_global_post"):
-        raise ValueError(f"Unknown fake_quant_mode={fake_quant_mode!r}.")
+    overrides = dict(fake_quant_mode_by_layer or {})
+    for mode in (fake_quant_mode, *overrides.values()):
+        if mode not in _FAKE_QUANT_MODES:
+            raise ValueError(f"Unknown fake_quant_mode={mode!r}.")
     cfg = pack.config
 
     # Collect target modules from the host model.
@@ -207,6 +215,12 @@ def enable_quantization(
     # Cross-check against the pack.
     pack_names = set(pack.layers.keys())
     model_names = set(target_by_name.keys())
+    unmatched_overrides = overrides.keys() - (pack_names & model_names)
+    if unmatched_overrides:
+        raise ValueError(
+            "fake_quant_mode_by_layer keys must name matched Linear layers, "
+            f"got {sorted(unmatched_overrides)}."
+        )
     missing_in_pack = sorted(model_names - pack_names)
     missing_in_model = sorted(pack_names - model_names)
     if missing_in_pack and strict:
@@ -247,7 +261,7 @@ def enable_quantization(
             device,
             output_dtype,
             nvfp_activation_num_samples,
-            fake_quant_mode,
+            overrides.get(name, fake_quant_mode),
         )
     # Finish validation before changing the host model.
     for name, new_mod in replacements.items():
