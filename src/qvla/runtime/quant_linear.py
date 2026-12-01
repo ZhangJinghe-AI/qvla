@@ -57,6 +57,7 @@ from qvla.core.quantize import (
     FP4_E2M1_MAX,
     _fp4_e2m1_dequantize,
     _fp4_e2m1_quantize,
+    _nvfp4_dynamic_activation,
     mxfp4_dequantize,
     mxfp4_quantize_activation,
     nvfp4_dequantize,
@@ -69,6 +70,59 @@ from qvla.core.pipeline import apply_input_pipeline
 
 logger = logging.getLogger(__name__)
 
+_FP16_K64_MODE = "fp16_global_post_k64_rz"
+_GLOBAL_POST_MODES = ("fp32_global_post", "fp16_global_post", _FP16_K64_MODE)
+_FAKE_QUANT_MODES = ("bf16", *_GLOBAL_POST_MODES)
+_HAS_MM_OUT_DTYPE = hasattr(torch.ops.aten.mm, "dtype")
+
+
+def _add_fp32_toward_zero(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Add FP32 partial sums with round-toward-zero semantics."""
+    rounded = left + right
+    left_is_larger = left.abs() >= right.abs()
+    larger = torch.where(left_is_larger, left, right)
+    smaller = torch.where(left_is_larger, right, left)
+    # Recover how much of the smaller addend the rounded sum retained (FastTwoSum).
+    retained = rounded - larger
+    rounded_away = torch.where(rounded >= 0, retained > smaller, retained < smaller)
+    toward_zero = torch.nextafter(rounded, torch.zeros_like(rounded))
+    return torch.where(rounded_away, toward_zero, rounded)
+
+
+def _fp16_matmul_if_exact(
+    x: torch.Tensor, weight: torch.Tensor, *, segmented: bool = False
+) -> torch.Tensor | None:
+    """Use FP16 operands with FP32 accumulation when the backend and data allow it."""
+    # Comparing round trips requires a host decision in eager mode.
+    if (
+        not _HAS_MM_OUT_DTYPE
+        or not x.is_cuda
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+        or torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+        or getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+    ):
+        return None
+    x_half = x.to(torch.float16)
+    if not torch.equal(x_half.float(), x):
+        return None
+    weight_half = weight.to(torch.float16)
+    if not torch.equal(weight_half.float(), weight):
+        return None
+
+    segment_size = 64
+    if not segmented or x_half.shape[1] <= segment_size:
+        return torch.mm(x_half, weight_half.t(), out_dtype=torch.float32)
+
+    accum = torch.mm(
+        x_half[:, :segment_size], weight_half[:, :segment_size].t(), out_dtype=torch.float32
+    )
+    for start in range(segment_size, x_half.shape[1], segment_size):
+        segment = slice(start, start + segment_size)
+        partial = torch.mm(x_half[:, segment], weight_half[:, segment].t(), out_dtype=torch.float32)
+        accum = _add_fp32_toward_zero(accum, partial)
+    return accum
+
 
 @dataclass(frozen=True)
 class _RuntimeFlags:
@@ -78,6 +132,7 @@ class _RuntimeFlags:
     skip_bias_add: bool       # phyai's `skip_bias_add` flag
     output_dtype: torch.dtype # cast the GEMM output to this before returning
     nvfp_activation_num_samples: int | None
+    fake_quant_mode: str
 
 
 class QuantLinear(nn.Module):
@@ -100,6 +155,7 @@ class QuantLinear(nn.Module):
         output_dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str = "cuda",
         nvfp_activation_num_samples: int | None = None,
+        fake_quant_mode: str = "bf16",
     ) -> None:
         super().__init__()
         self.in_features = pack.in_features
@@ -135,6 +191,27 @@ class QuantLinear(nn.Module):
         self.act_scale_mode = pack.act_scale_mode
         self.act_scale_granularity = pack.act_scale_granularity
         self.name = pack.name
+        if fake_quant_mode not in _FAKE_QUANT_MODES:
+            raise ValueError(f"Unknown fake_quant_mode={fake_quant_mode!r}.")
+        if fake_quant_mode in _GLOBAL_POST_MODES:
+            if (
+                self.weight_format != "nvfp"
+                or self.act_format != "nvfp"
+                or self.weight_bits != 4
+                or self.act_bits != 4
+                or self.group_size != 16
+                or self.act_scale_mode != "dynamic"
+                or self.act_scale_granularity != "per_block"
+            ):
+                raise ValueError(
+                    f"QuantLinear({self.name!r}): {fake_quant_mode} requires "
+                    "dynamic per-block NVFP4 W4A4 with group_size=16."
+                )
+            if pack.weight_scale_2 is None or pack.weight_scale.numel() != 1:
+                raise ValueError(
+                    f"QuantLinear({self.name!r}): {fake_quant_mode} requires "
+                    "NVFP4 weight block scales and a scalar weight global scale."
+                )
         if self.weight_format == "nvfp" and self.group_size != 16:
             raise ValueError(
                 f"QuantLinear({pack.name!r}): NVFP4 weight requires group_size=16, "
@@ -218,6 +295,7 @@ class QuantLinear(nn.Module):
             skip_bias_add=skip_bias_add,
             output_dtype=output_dtype,
             nvfp_activation_num_samples=nvfp_activation_num_samples,
+            fake_quant_mode=fake_quant_mode,
         )
 
         device_t = torch.device(device)
@@ -433,6 +511,7 @@ class QuantLinear(nn.Module):
             f"group_size={self.group_size}, scope={self.scope}, "
             f"act_scale_mode={self.act_scale_mode}, "
             f"act_scale_granularity={self.act_scale_granularity}, "
+            f"fake_quant_mode={self._flags.fake_quant_mode}, "
             f"pipeline={','.join(self._transform_pipeline) or 'none'}, "
             f"has_perm={self._has_perm}, "
             f"has_smooth={self._has_smooth}, "
@@ -539,10 +618,8 @@ class QuantLinear(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize activations. Returns ``(x_dequant, scale)``.
 
-        Supports signed symmetric int4 and E2M1 fp4 grids. We dequantize back
-        to bf16 here rather than carrying 4-bit codes through the GEMM, because
-        the GEMM kernel is bf16. The quant is still information-lossy in the
-        same way the native 4-bit path would be.
+        The post-scale modes return block-dequantized activations and
+        the per-sample global scale for the GEMM epilogue.
         """
         if self._act_no_quant:
             return x_rot, torch.ones(1, 1, device=x_rot.device, dtype=torch.float32)
@@ -551,6 +628,14 @@ class QuantLinear(nn.Module):
             if self.act_scale_mode == "dynamic":
                 num_samples = self._flags.nvfp_activation_num_samples
                 assert num_samples is not None
+                if self._flags.fake_quant_mode in _GLOBAL_POST_MODES:
+                    return _nvfp4_dynamic_activation(
+                        x_rot,
+                        group_size=self.group_size,
+                        num_samples=num_samples,
+                        apply_global_scale=False,
+                        use_stored_block_scale=self._flags.fake_quant_mode == _FP16_K64_MODE,
+                    )
                 x_dequant = nvfp4_quantize_activation(
                     x_rot,
                     group_size=self.group_size,
@@ -666,6 +751,33 @@ class QuantLinear(nn.Module):
         # Standard linear: y = x @ W.T
         return torch.nn.functional.linear(x, W_fp, bias=None)
 
+    def _matmul_fp32_global_post(
+        self, x_local: torch.Tensor, act_global_scale: torch.Tensor
+    ) -> torch.Tensor:
+        mode = self._flags.fake_quant_mode
+        if x_local.is_cuda and torch.backends.cuda.matmul.allow_tf32:
+            raise RuntimeError(
+                f"{mode} requires IEEE FP32 CUDA matmul. "
+                "Set torch.set_float32_matmul_precision('highest') before inference."
+            )
+        w_local = nvfp4_dequantize(
+            self.qweight, None, self.weight_scale_2.float(), group_size=self.group_size
+        )
+        with torch.autocast(device_type=x_local.device.type, enabled=False):
+            x_mat = x_local.reshape(-1, self.in_features)
+            accum = None
+            if mode == "fp16_global_post":
+                accum = _fp16_matmul_if_exact(x_mat, w_local)
+            elif mode == _FP16_K64_MODE:
+                accum = _fp16_matmul_if_exact(x_mat, w_local, segmented=True)
+            if accum is None:
+                accum = torch.nn.functional.linear(x_mat, w_local, bias=None)
+            # The flattened token rows are grouped by sample.
+            accum = accum.reshape(act_global_scale.shape[0], -1, self.out_features)
+            alpha = act_global_scale * self.weight_scale.float().reshape(())
+            y = (accum * alpha).to(self._flags.output_dtype)
+        return y.reshape(*x_local.shape[:-1], self.out_features)
+
     def forward(self, x: torch.Tensor):
         if x.shape[-1] != self.in_features:
             raise ValueError(
@@ -678,12 +790,15 @@ class QuantLinear(nn.Module):
         x_rot = self._apply_transform(x_cast)
 
         # 2. Activation quant -> dequant (lossy round to int4).
-        x_q, _scale = self._quantize_activation(x_rot)
+        x_q, scale = self._quantize_activation(x_rot)
         if self.act_clip.ndim == 2 or self.act_scale_mode == "per_step":
             self._step_counter += 1
 
         # 3. Main GEMM.
-        y = self._matmul_kernel(x_q)
+        if self._flags.fake_quant_mode in _GLOBAL_POST_MODES:
+            y = self._matmul_fp32_global_post(x_q, scale)
+        else:
+            y = self._matmul_kernel(x_q)
 
         # 4. Optional residual correction (rotation-tamed outliers).
         if self._has_residual:

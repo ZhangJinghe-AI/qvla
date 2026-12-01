@@ -122,7 +122,8 @@ the full-precision model) instead of plain activation statistics alone.
 The new model server (`pi05-phyai-qvla.py`) does:
 
 ```python
-from qvla import Pack, enable_quantization
+from qvla import enable_quantization
+from qvla.core.pack import Pack
 
 # 1. Build PhyAI model normally.
 self._engine = Engine(EngineArgs(plugin="pi05", ...))
@@ -141,6 +142,61 @@ include/exclude regex pair, and replaces each match with an
 `QuantLinear` carrying its share of the pack. Per-step DiT activation
 scales remain correct under CUDA-graph capture because the Euler loop is
 unrolled at capture time (see `step_context.py`).
+
+For a dynamic NVFP4 W4A4 pack with group size 16, pass
+`fake_quant_mode="fp32_global_post"` to `enable_quantization` to run an FP32
+GEMM on block-dequantized operands. The result is multiplied by the product
+of the activation and weight global scales before casting to the output dtype.
+Use the same pack and provide `nvfp_activation_num_samples` for the batch.
+Set `torch.set_float32_matmul_precision("highest")` before CUDA inference.
+The default `fake_quant_mode="bf16"` uses the existing fake quant path.
+
+`fp16_global_post` uses FP16 operands with FP32 accumulation, then applies
+the same global scales and output cast. Both block-dequantized operands must
+round-trip through FP16 exactly. Eager CUDA with FP32 matmul output support
+and FP16 reduced-precision accumulation disabled can use the FP16 branch.
+An inexact cast, an unsupported backend, CUDA graph capture, or
+`torch.compile` uses the FP32 post-scale path.
+
+`fp16_global_post_k64_rz` uses the stored FP8 E4M3 activation block scale for
+dequantization. If the scale rounds to zero, the decoded block is zero. FP4
+encoding still floors the scale at `1e-12` to guard the divisor. The mode computes one
+FP32 partial sum per 64 input features and adds the partial sums in input order,
+rounding each addition toward zero. The existing FP16 support and exactness
+checks still apply. The fallback uses an FP32 GEMM with the same decoded operands.
+Use this mode for numerical comparison. It launches multiple GEMMs per layer.
+
+For the Pi0.5 selective experiment on Jetson Thor, set
+`torch.set_float32_matmul_precision("highest")`, disable reduced-precision FP16
+accumulation, and choose the segmented FP16 mode for the MLP down projections.
+
+```python
+import torch
+from qvla import enable_quantization
+
+torch.set_float32_matmul_precision("highest")
+torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+
+enable_quantization(
+    model,
+    pack,
+    output_dtype=torch.bfloat16,
+    nvfp_activation_num_samples=1,
+    fake_quant_mode="fp32_global_post",
+    fake_quant_mode_by_layer={
+        name: "fp16_global_post_k64_rz"
+        for name in pack.layers
+        if name.endswith(".mlp.down_proj")
+    },
+)
+```
+
+The override keys are qualified layer names shared by the model and pack.
+Use `fp16_global_post` in the overrides for the single-GEMM FP16 baseline.
+Omit `fake_quant_mode_by_layer` for the FP32 post-scale baseline with the same
+pack and model inputs.
 
 ## Multi-model story
 

@@ -296,11 +296,11 @@ def nvfp4_quantize(
 
 def nvfp4_dequantize(
     codes: torch.Tensor,
-    s_global: torch.Tensor,
+    s_global: torch.Tensor | None,
     s_block: torch.Tensor,
     group_size: int = NVFP4_BLOCK_SIZE,
 ) -> torch.Tensor:
-    """``x = e2m1(codes) * s_block * s_global``."""
+    """Decode with block scales and an optional global scale."""
     _validate_nvfp4_group_size(group_size)
     N, K = codes.shape
     if K % group_size != 0 or s_block.shape != (N, K // group_size):
@@ -310,11 +310,10 @@ def nvfp4_dequantize(
             f"got {tuple(s_block.shape)}."
         )
     vals = _fp4_e2m1_dequantize(codes, device=codes.device)
-    return (
-        vals.reshape(N, K // group_size, group_size)
-        * s_block.unsqueeze(2)
-        * s_global.reshape(1, 1, 1)
-    ).reshape(N, K)
+    dequant = vals.reshape(N, K // group_size, group_size) * s_block.unsqueeze(2)
+    if s_global is not None:
+        dequant = dequant * s_global.reshape(1, 1, 1)
+    return dequant.reshape(N, K)
 
 
 def nvfp4_quantize_activation(
@@ -328,6 +327,24 @@ def nvfp4_quantize_activation(
     Applies one ``s_global`` per sample and per-token per-16-element FP8
     ``s_block`` along the last dimension, then rounds to E2M1 and dequantizes
     back to float. Leading rows must contain equally sized, contiguous samples.
+    """
+    dequant, _ = _nvfp4_dynamic_activation(
+        x, group_size=group_size, num_samples=num_samples, apply_global_scale=True
+    )
+    return dequant
+
+
+def _nvfp4_dynamic_activation(
+    x: torch.Tensor,
+    *,
+    group_size: int,
+    num_samples: int,
+    apply_global_scale: bool,
+    use_stored_block_scale: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return FP32 decoded activations and global scales of shape (B, 1, 1).
+
+    With ``use_stored_block_scale``, the scale floor only guards FP4 encoding.
     """
     _validate_nvfp4_group_size(group_size)
     if num_samples <= 0:
@@ -358,15 +375,20 @@ def nvfp4_quantize_activation(
         num_samples, rows_per_sample, num_blocks, group_size
     )
     block_amax = blocks.abs().amax(dim=3).clamp_min(1e-12)
-    s_block = _cast_fp8_e4m3(
+    stored_block_scale = _cast_fp8_e4m3(
         (block_amax / FP4_E2M1_MAX) / s_global
-    ).clamp_min(1e-12)
+    )
+    encoding_block_scale = stored_block_scale.clamp_min(1e-12)
 
-    effective_scale = s_global * s_block
+    effective_scale = s_global * encoding_block_scale
     scaled = blocks / effective_scale.unsqueeze(3)
     _, q_vals = _fp4_e2m1_quantize(scaled)
-    dequant = q_vals * effective_scale.unsqueeze(3)
-    return dequant.reshape(orig_shape)
+    if use_stored_block_scale:
+        dequant_scale = s_global * stored_block_scale if apply_global_scale else stored_block_scale
+    else:
+        dequant_scale = effective_scale if apply_global_scale else encoding_block_scale
+    dequant = q_vals * dequant_scale.unsqueeze(3)
+    return dequant.reshape(orig_shape), s_global
 
 
 def nvfp4_static_global_scale_from_channel_amax(
