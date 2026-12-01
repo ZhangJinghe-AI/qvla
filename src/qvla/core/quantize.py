@@ -340,8 +340,12 @@ def _nvfp4_dynamic_activation(
     group_size: int,
     num_samples: int,
     apply_global_scale: bool,
+    use_stored_block_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return FP32 decoded activations and global scales of shape (B, 1, 1)."""
+    """Return FP32 decoded activations and global scales of shape (B, 1, 1).
+
+    With ``use_stored_block_scale``, the scale floor only guards FP4 encoding.
+    """
     _validate_nvfp4_group_size(group_size)
     if num_samples <= 0:
         raise ValueError(f"num_samples must be positive, got {num_samples}.")
@@ -371,14 +375,18 @@ def _nvfp4_dynamic_activation(
         num_samples, rows_per_sample, num_blocks, group_size
     )
     block_amax = blocks.abs().amax(dim=3).clamp_min(1e-12)
-    s_block = _cast_fp8_e4m3(
+    stored_block_scale = _cast_fp8_e4m3(
         (block_amax / FP4_E2M1_MAX) / s_global
-    ).clamp_min(1e-12)
+    )
+    encoding_block_scale = stored_block_scale.clamp_min(1e-12)
 
-    effective_scale = s_global * s_block
+    effective_scale = s_global * encoding_block_scale
     scaled = blocks / effective_scale.unsqueeze(3)
     _, q_vals = _fp4_e2m1_quantize(scaled)
-    dequant_scale = effective_scale if apply_global_scale else s_block
+    if use_stored_block_scale:
+        dequant_scale = s_global * stored_block_scale if apply_global_scale else stored_block_scale
+    else:
+        dequant_scale = effective_scale if apply_global_scale else encoding_block_scale
     dequant = q_vals * dequant_scale.unsqueeze(3)
     return dequant.reshape(orig_shape), s_global
 

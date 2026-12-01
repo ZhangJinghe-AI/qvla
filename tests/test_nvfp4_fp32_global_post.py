@@ -18,13 +18,14 @@ from qvla.core.quantize import (
     rtn_quantize,
 )
 from qvla.runtime import enable_quantization
+from qvla.runtime.quant_linear import _add_fp32_toward_zero
 
 
-def _model_and_pack():
+def _model_and_pack(in_features=32):
     model = nn.Module()
     model.paligemma_lm = nn.Module()
     block = nn.Module()
-    block.qkv_proj = nn.Linear(32, 7, bias=True, dtype=torch.bfloat16)
+    block.qkv_proj = nn.Linear(in_features, 7, bias=True, dtype=torch.bfloat16)
     model.paligemma_lm.layers = nn.ModuleList([block])
     name = "paligemma_lm.layers.0.qkv_proj"
     linear = block.qkv_proj
@@ -32,7 +33,7 @@ def _model_and_pack():
     layer = LayerPack(
         name=name,
         scope="llm",
-        in_features=32,
+        in_features=in_features,
         out_features=7,
         bias_present=True,
         qweight=weight.qweight,
@@ -41,7 +42,7 @@ def _model_and_pack():
         weight_format="nvfp",
         weight_bits=4,
         group_size=16,
-        rotation=identity_transform(32, 16),
+        rotation=identity_transform(in_features, 16),
         act_bits=4,
         act_format="nvfp",
         act_scale_granularity="per_block",
@@ -65,7 +66,9 @@ def _model_and_pack():
         ),
     ],
 )
-def test_same_pack_selects_bf16_or_fp32_global_post(tmp_path, device):
+def test_same_pack_selects_bf16_or_fp32_global_post(tmp_path, device, monkeypatch):
+    if device == "cuda":
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     torch.manual_seed(17)
     legacy, pack, name = _model_and_pack()
     post, _, _ = _model_and_pack()
@@ -221,3 +224,105 @@ def test_fp16_global_post_exact_operands_and_fp32_fallback(monkeypatch):
         module.weight_scale_2[:, 0] = 1e-12
     assert torch.equal(selected(x), original(x))
     assert len(calls) == 1
+
+
+def test_fp32_add_toward_zero():
+    large, tiny = 2.0**35, 2.0**-20
+    left = torch.tensor([1.0, -1.0, large, tiny, 1.0, -1.0, 1.0], dtype=torch.float32)
+    right = torch.tensor([3 * 2.0**-25, -3 * 2.0**-25, -tiny, -large,
+                          -2.0**-26, 2.0**-26, -1.0], dtype=torch.float32)
+    smaller_large = large - 2.0**11
+    smaller_one = 1.0 - 2.0**-24
+    expected = torch.tensor(
+        [1.0, -1.0, smaller_large, -smaller_large, smaller_one, -smaller_one, 0.0],
+        dtype=torch.float32,
+    )
+    assert torch.equal(_add_fp32_toward_zero(left, right).view(torch.int32),
+                       expected.view(torch.int32))
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or not hasattr(torch.ops.aten.mm, "dtype"),
+                reason="CUDA torch.mm with out_dtype is required",
+            ),
+        ),
+    ],
+)
+def test_fp16_k64_stored_block_scale_and_fallback(monkeypatch, device):
+    if device == "cuda":
+        cuda_matmul = torch.backends.cuda.matmul
+        monkeypatch.setattr(cuda_matmul, "allow_tf32", False)
+        monkeypatch.setattr(cuda_matmul, "allow_fp16_reduced_precision_reduction", False)
+        if hasattr(cuda_matmul, "allow_fp16_accumulation"):
+            monkeypatch.setattr(cuda_matmul, "allow_fp16_accumulation", False)
+
+    model, pack, name = _model_and_pack(in_features=144)
+    enable_quantization(
+        model, pack, device=device, nvfp_activation_num_samples=2,
+        fake_quant_mode="fp32_global_post",
+        fake_quant_mode_by_layer={name: "fp16_global_post_k64_rz"},
+    )
+    selected = model.get_submodule(name)
+    x = torch.ones(2, 3, 144, device=device, dtype=torch.bfloat16)
+    x[1] *= 2
+    x[..., :16] *= 2.0**-30
+    x_local, gx = selected._quantize_activation(x)
+    legacy, legacy_gx = _nvfp4_dynamic_activation(
+        x, group_size=16, num_samples=2, apply_global_scale=False
+    )
+    assert torch.equal(gx, legacy_gx)
+    assert legacy[..., :16].count_nonzero() == 2 * 3 * 16
+    assert x_local[..., :16].count_nonzero() == 0
+    assert torch.equal(x_local[..., 16:], legacy[..., 16:])
+    x_mat = x_local.reshape(-1, 144)
+    weight = nvfp4_dequantize(selected.qweight, None, selected.weight_scale_2)
+    assert torch.equal(x_mat.half().float(), x_mat)
+    assert torch.equal(weight.half().float(), weight)
+
+    def finish(accum):
+        return (accum.reshape(2, 3, 7) * (gx * selected.weight_scale)).bfloat16() + selected.bias
+
+    mm = torch.mm
+    if device == "cuda":
+        left, right = x_mat.half(), weight.half()
+        partials = [
+            mm(a, b.t(), out_dtype=torch.float32)
+            for a, b in zip(left.split(64, dim=1), right.split(64, dim=1))
+        ]
+        accum = partials[0]
+        for partial in partials[1:]:
+            precise = accum.double() + partial.double()
+            rounded = precise.float()
+            accum = torch.where(
+                rounded.abs() > precise.abs(), torch.nextafter(rounded, torch.zeros_like(rounded)), rounded
+            )
+    else:
+        accum = F.linear(x_mat, weight)
+
+    calls = []
+
+    def record_mm(left, right, *, out_dtype):
+        calls.append((left.shape[1], left.dtype, right.dtype, out_dtype))
+        return mm(left, right, out_dtype=out_dtype)
+
+    monkeypatch.setattr(torch, "mm", record_mm)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        assert torch.equal(selected(x), finish(accum))
+    assert calls == (
+        [(k, torch.float16, torch.float16, torch.float32) for k in (64, 64, 16)]
+        if device == "cuda" else []
+    )
+
+    # Older packs may store an FP32 scale floor that is lossy in FP16.
+    calls.clear()
+    selected.weight_scale_2[:, 1] = 1e-12
+    weight = nvfp4_dequantize(selected.qweight, None, selected.weight_scale_2)
+    assert not torch.equal(weight.half().float(), weight)
+    assert torch.equal(selected(x), finish(F.linear(x_mat, weight)))
+    assert calls == []

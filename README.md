@@ -158,9 +158,17 @@ and FP16 reduced-precision accumulation disabled can use the FP16 branch.
 An inexact cast, an unsupported backend, CUDA graph capture, or
 `torch.compile` uses the FP32 post-scale path.
 
+`fp16_global_post_k64_rz` uses the stored FP8 E4M3 activation block scale for
+dequantization. If the scale rounds to zero, the decoded block is zero. FP4
+encoding still floors the scale at `1e-12` to guard the divisor. The mode computes one
+FP32 partial sum per 64 input features and adds the partial sums in input order,
+rounding each addition toward zero. The existing FP16 support and exactness
+checks still apply. The fallback uses an FP32 GEMM with the same decoded operands.
+Use this mode for numerical comparison. It launches multiple GEMMs per layer.
+
 For the Pi0.5 selective experiment on Jetson Thor, set
 `torch.set_float32_matmul_precision("highest")`, disable reduced-precision FP16
-accumulation, and choose the FP16 mode for the MLP down projections:
+accumulation, and choose the segmented FP16 mode for the MLP down projections.
 
 ```python
 import torch
@@ -178,7 +186,7 @@ enable_quantization(
     nvfp_activation_num_samples=1,
     fake_quant_mode="fp32_global_post",
     fake_quant_mode_by_layer={
-        name: "fp16_global_post"
+        name: "fp16_global_post_k64_rz"
         for name in pack.layers
         if name.endswith(".mlp.down_proj")
     },
@@ -186,8 +194,9 @@ enable_quantization(
 ```
 
 The override keys are qualified layer names shared by the model and pack.
-Omit `fake_quant_mode_by_layer` for the FP32 post-scale baseline with the
-same pack and model inputs.
+Use `fp16_global_post` in the overrides for the single-GEMM FP16 baseline.
+Omit `fake_quant_mode_by_layer` for the FP32 post-scale baseline with the same
+pack and model inputs.
 
 ## Multi-model story
 

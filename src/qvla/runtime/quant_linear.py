@@ -70,12 +70,28 @@ from qvla.core.pipeline import apply_input_pipeline
 
 logger = logging.getLogger(__name__)
 
-_GLOBAL_POST_MODES = ("fp32_global_post", "fp16_global_post")
+_FP16_K64_MODE = "fp16_global_post_k64_rz"
+_GLOBAL_POST_MODES = ("fp32_global_post", "fp16_global_post", _FP16_K64_MODE)
 _FAKE_QUANT_MODES = ("bf16", *_GLOBAL_POST_MODES)
 _HAS_MM_OUT_DTYPE = hasattr(torch.ops.aten.mm, "dtype")
 
 
-def _fp16_matmul_if_exact(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+def _add_fp32_toward_zero(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Add FP32 partial sums with round-toward-zero semantics."""
+    rounded = left + right
+    left_is_larger = left.abs() >= right.abs()
+    larger = torch.where(left_is_larger, left, right)
+    smaller = torch.where(left_is_larger, right, left)
+    # Recover how much of the smaller addend the rounded sum retained (FastTwoSum).
+    retained = rounded - larger
+    rounded_away = torch.where(rounded >= 0, retained > smaller, retained < smaller)
+    toward_zero = torch.nextafter(rounded, torch.zeros_like(rounded))
+    return torch.where(rounded_away, toward_zero, rounded)
+
+
+def _fp16_matmul_if_exact(
+    x: torch.Tensor, weight: torch.Tensor, *, segmented: bool = False
+) -> torch.Tensor | None:
     """Use FP16 operands with FP32 accumulation when the backend and data allow it."""
     # Comparing round trips requires a host decision in eager mode.
     if (
@@ -93,7 +109,19 @@ def _fp16_matmul_if_exact(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     weight_half = weight.to(torch.float16)
     if not torch.equal(weight_half.float(), weight):
         return None
-    return torch.mm(x_half, weight_half.t(), out_dtype=torch.float32)
+
+    segment_size = 64
+    if not segmented or x_half.shape[1] <= segment_size:
+        return torch.mm(x_half, weight_half.t(), out_dtype=torch.float32)
+
+    accum = torch.mm(
+        x_half[:, :segment_size], weight_half[:, :segment_size].t(), out_dtype=torch.float32
+    )
+    for start in range(segment_size, x_half.shape[1], segment_size):
+        segment = slice(start, start + segment_size)
+        partial = torch.mm(x_half[:, segment], weight_half[:, segment].t(), out_dtype=torch.float32)
+        accum = _add_fp32_toward_zero(accum, partial)
+    return accum
 
 
 @dataclass(frozen=True)
@@ -606,6 +634,7 @@ class QuantLinear(nn.Module):
                         group_size=self.group_size,
                         num_samples=num_samples,
                         apply_global_scale=False,
+                        use_stored_block_scale=self._flags.fake_quant_mode == _FP16_K64_MODE,
                     )
                 x_dequant = nvfp4_quantize_activation(
                     x_rot,
@@ -736,7 +765,11 @@ class QuantLinear(nn.Module):
         )
         with torch.autocast(device_type=x_local.device.type, enabled=False):
             x_mat = x_local.reshape(-1, self.in_features)
-            accum = _fp16_matmul_if_exact(x_mat, w_local) if mode == "fp16_global_post" else None
+            accum = None
+            if mode == "fp16_global_post":
+                accum = _fp16_matmul_if_exact(x_mat, w_local)
+            elif mode == _FP16_K64_MODE:
+                accum = _fp16_matmul_if_exact(x_mat, w_local, segmented=True)
             if accum is None:
                 accum = torch.nn.functional.linear(x_mat, w_local, bias=None)
             # The flattened token rows are grouped by sample.

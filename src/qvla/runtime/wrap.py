@@ -193,8 +193,10 @@ def enable_quantization(
         fake_quant_mode: Default mode for replaced layers. "bf16" selects the
             existing Fake Quant path. Dynamic NVFP4 W4A4 supports
             "fp32_global_post" with FP32 operands and "fp16_global_post" with
-            exact FP16 operands when supported. Both use FP32 accumulation
-            followed by global scaling and the output dtype cast.
+            exact FP16 operands when supported. "fp16_global_post_k64_rz" uses
+            stored FP8 activation block scales and combines FP16 GEMMs over
+            K segments of 64 with FP32 additions rounded toward zero. All
+            post-scale modes apply global scaling before the output dtype cast.
         fake_quant_mode_by_layer: Optional mode overrides keyed by the exact
             qualified names of layers present in both the model and the pack.
 
